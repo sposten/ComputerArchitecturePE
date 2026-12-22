@@ -442,3 +442,530 @@ The software takes one path through the `if`. The hardware takes all of them and
 It works, but it's slow. The clock has to be long enough for the longest instruction, which is the load: instruction memory, then registers, then the ALU, then data memory, then registers again. A humble `add` skips the data memory and then sits idle waiting for the tick. Worse, at any instant only one of the five stages is doing anything useful. That's an expensive factory with one worker walking from station to station. Part 2 hires the rest of the crew.
 
 > **Try It Yourself (6 mins):** Suppose instruction memory takes 200 ps, register reads 100, the ALU 150, data memory 200 and register writes 50. (a) How long does each of `add`, `lw`, `sw` and `beq` need? (b) What's the shortest clock period for the single-cycle design, and its frequency? (c) Which control signals would you set for `lui`, and what's missing from Figure 4 to support it?
+
+## Part 2: Making It Fast
+
+### 8. How Fast Is Fast? The One Equation
+
+Before speeding anything up, agree on what "fast" means. There's one equation for how long a program takes, and it's so central that architects call it the **iron law**:
+
+$$ \text{time} = \text{instructions} \times \frac{\text{cycles}}{\text{instruction}} \times \frac{\text{seconds}}{\text{cycle}} $$
+
+Every performance trick ever invented attacks one of those three terms, usually at some cost to another:
+
+| Term | Who controls it | How it's improved |
+| :--- | :--- | :--- |
+| Instructions | Your algorithm, the compiler, the ISA | Do less work; vector instructions do several operations each |
+| Cycles per instruction (**CPI**) | The microarchitecture, and how well your code suits it | Pipelines, caches, prediction, running several at once |
+| Seconds per cycle | Circuit design and manufacturing | Shorter critical paths, better transistors, more power |
+
+People often flip CPI over and quote **IPC**, instructions per cycle. Higher is better. A modern big core can finish several instructions per cycle on friendly code, and far less than one on code that keeps waiting for memory. When someone asks why a program is slow, IPC is the first number to look at (Section 39 shows how).
+
+#### Clock Speed Alone Tells You Nothing
+
+A worked example, with invented numbers. Chip A runs at 5 GHz with a CPI of 1.0 on your program. Chip B runs at 4 GHz with a CPI of 0.6. For a billion instructions:
+
+$$ t_A = \frac{10^9 \times 1.0}{5 \times 10^9} = 0.20\ \text{s} \qquad t_B = \frac{10^9 \times 0.6}{4 \times 10^9} = 0.15\ \text{s} $$
+
+The "slower" chip wins by a third. That's why gigahertz comparisons between different designs mean so little.
+
+#### Amdahl's Law: Know What's Worth Fixing
+
+If a part of a program takes a fraction $p$ of the time and you make that part $s$ times faster, the overall speedup is
+
+$$ S = \frac{1}{(1 - p) + p/s} $$
+
+Say file parsing takes 20% of the run. Make it 10 times faster and the total improves by $1/(0.8 + 0.02) \approx 1.22$. Make it infinitely fast and you only reach 1.25. The law also covers adding cores: if 10% of the work can't be split up, a thousand cores can't get you past 10 times faster. **Measure first, then fix the big thing.** It sounds obvious, and it's ignored daily.
+
+#### The Power Wall
+
+For decades, shrinking transistors also let their voltage drop, so each generation ran faster at about the same heat. In the mid-2000s the voltage stopped falling. The energy to flip a switch goes roughly with the square of the voltage, and power is that energy times how often you do it. Pushing the clock higher now means more heat than a chip can shed. So designers spent their growing supply of transistors on other things: more cores, bigger caches, cleverer prediction, and special-purpose units for graphics, video and AI. That's why the rest of this part exists.
+
+> **Try It Yourself (5 mins):** (a) A program executes 6 billion instructions with a CPI of 0.5 at 3 GHz. How long does it take? (b) A new compiler removes 20% of the instructions, but the remaining ones are heavier, so the CPI rises to 0.6. Better or worse? (c) You can make 60% of a job 3 times faster, or 25% of it 100 times faster. Which wins?
+
+### 9. Pipelining: The Laundry Trick
+
+You have four loads of laundry, and a washer, a dryer and a folding table. Nobody waits for the first load to be folded before starting the second wash. As soon as the washer is free, the next load goes in. Each load takes just as long from start to finish, but finished loads come out much more often.
+
+That's a **pipeline**. Cut the processor from Section 7 at its five stages, put a register at each cut, and let five instructions be in progress at once:
+
+| Stage | Name | Job |
+| :--- | :--- | :--- |
+| IF | Instruction fetch | Read the instruction at `pc` |
+| ID | Decode | Read registers, build the immediate |
+| EX | Execute | ALU work, address calculation, branch decision |
+| MEM | Memory | Load or store |
+| WB | Write back | Put the result in the register file |
+
+The clock now only has to be long enough for the slowest *stage*. With the times from Section 7's exercise, that drops from 700 ps to 200 ps, plus a little for the new registers. Each instruction takes five short cycles, but one *finishes* every cycle, so CPI can approach 1 at 3.5 times the clock rate.
+
+It's not five times faster for two reasons. The stages aren't equal, and the registers cost time too. The third reason is more interesting: instructions depend on each other.
+
+#### Hazards
+
+A **hazard** is a situation where the next instruction can't safely proceed on schedule. There are three kinds:
+
+- **Structural:** two instructions want the same hardware at once. Mostly solved by having enough of it, such as separate instruction and data caches.
+- **Data:** an instruction needs a result that isn't ready.
+- **Control:** a branch hasn't decided yet, so what should be fetched next?
+
+![A pipeline diagram with instructions as rows and clock cycles as columns. A load is followed by an add that needs its value, so the add waits one cycle. An arrow shows the loaded value being forwarded from the end of the memory stage to the start of execute.](figures/pipeline.svg)
+
+*Figure 5. Four instructions in a five-stage pipeline. The `add` needs the value `lw` is still fetching, so it waits one cycle (hatched). Then the value is forwarded straight to the ALU without waiting for write back.*
+
+#### Forwarding: Don't Wait for the Paperwork
+
+Look at `add t0, t1, t2` followed by `sub t3, t0, t4`. The sum exists at the end of the `add`'s EX stage. But it doesn't reach the register file until WB, two cycles later. Waiting for it would be silly. **Forwarding** (or bypassing) adds wires that carry a fresh result straight back to the ALU's input, with a mux to choose it.
+
+It fixes nearly everything except one case. A load's value doesn't exist until the end of MEM. If the very next instruction needs it, no wire can send data back in time, so the pipeline has to **stall** for a cycle: a bubble moves through where an instruction should have been. This is the **load-use hazard**.
+
+`code/thimble/timing.py` runs real programs on Thimble and counts these penalties. Here's a loop that adds up 200 numbers:
+
+```asm
+loop:
+    lw   t0, 0(s0)
+    add  s2, s2, t0             # uses the loaded value at once: one stall
+    addi s0, s0, 4
+    addi s1, s1, -1
+    bnez s1, loop
+```
+
+```text
+Data hazards (sum of 200 numbers)
+  no forwarding  1009 instructions    808 stalls  2219 cycles  CPI 2.20
+  forwarding     1009 instructions    200 stalls  1611 cycles  CPI 1.60
+  reordered      1009 instructions      0 stalls  1411 cycles  CPI 1.40
+```
+
+Without forwarding there are four stalls per trip around the loop. Forwarding leaves only the load-use one. The last line comes from moving `addi s0, s0, 4` between the load and the `add`. Same instructions, same answer, no stall. Compilers do this constantly. It's called **instruction scheduling**.
+
+What's left in that 1.40? Branches. The loop's `bnez` jumps back 199 times, and this simple pipeline always guesses that it won't.
+
+> [!NOTE]
+> **Simplification.** This is the classic teaching pipeline. Real cores have more stages (commonly somewhere between 10 and 20) and many instructions at each. The hazards are the same three.
+
+> **Try It Yourself (7 mins):** (a) Count the stalls, with forwarding: `lw a0, 0(s0)` / `lw a1, 4(s0)` / `add a2, a0, a1` / `sw a2, 8(s0)`. (b) Can you reorder those four to remove the stall? (c) What about `lw a0` / `add a0, a0, a3` / `lw a1` / `add a1, a1, a3`?
+
+### 10. Branch Prediction: Guessing for a Living
+
+About one instruction in five or six in typical code is a branch. In our pipeline the decision comes in the third stage, so by the time it's known, two more instructions have been fetched. In a modern core with a deep pipeline and several instructions per cycle, a hundred or more may be in flight. Stopping at each branch would throw away most of the machine.
+
+So processors guess. If the guess is right, nothing was lost. If it's wrong, the work done since is thrown away, and fetching restarts at the correct place. That's a **misprediction**, and on current big cores it costs somewhere around 10 to 20 cycles.
+
+#### From Dumb to Clever
+
+- **Always guess "not taken."** No memory needed. Terrible for loops, which are taken nearly every time.
+- **One bit per branch:** guess whatever it did last time. In a loop, it's wrong twice per visit: once at the exit, and once more on the first trip of the next visit, because the exit is what it remembers.
+- **Two bits per branch:** a counter from 0 to 3. Guess "taken" at 2 or 3. One odd outcome isn't enough to change its mind, so a loop costs only one miss per visit.
+- **Use history:** record the last several outcomes of *all* branches, mix that pattern with the branch's address, and look up a counter with the result. The predictor can now learn "taken, taken, taken, not taken" and get the exit right too. The simple version is **gshare**.
+
+```python
+class TwoBit:
+    """A counter from 0 to 3 per branch: two wrong guesses in a row to change its mind."""
+    def __init__(self, entries=64): self.count, self.n = [1] * entries, entries
+    def guess(self, pc): return self.count[pc // 4 % self.n] >= 2
+    def learn(self, pc, taken):
+        i = pc // 4 % self.n
+        self.count[i] = min(3, self.count[i] + 1) if taken else max(0, self.count[i] - 1)
+```
+
+On a loop of four inside a loop of a hundred:
+
+```text
+Branch predictors (nested loops)
+  NotTaken  399 wrong of 500  accuracy 20.2%  CPI 1.73
+  OneBit    202 wrong of 500  accuracy 59.6%  CPI 1.37
+  TwoBit    103 wrong of 500  accuracy 79.4%  CPI 1.19
+  GShare     12 wrong of 500  accuracy 97.6%  CPI 1.03
+```
+
+Real predictors go much further, combining several tables with different history lengths, and are right well over 95% of the time on most code. They also have to guess *where* a jump goes, not only whether it happens. A **branch target buffer (BTB)** remembers destinations, and a small **return stack** remembers where function calls came from.
+
+#### Seeing It on Real Hardware
+
+`code/c/branches.c` adds up the values of at least 128 in an array of random bytes. Then it sorts the array and does it again. The same values, the same number of additions, and the same instructions:
+
+```text
+@@BRANCHES@@
+```
+
+Shuffled, each branch is a coin flip and the predictor is wrong half the time. Sorted, it's a long run of "no" and then a long run of "yes."
+
+> [!TIP]
+> **Before you sort your data to please the predictor:** compilers often remove such branches on their own, using a conditional-select instruction or vector code. The test needed an empty `asm` statement to stop Clang from doing that. Unpredictable branches in a hot loop are worth fixing, but look at the machine code or a profiler first.
+
+> **Try It Yourself (6 mins):** (a) A branch goes T, T, N, T, T, N, forever. After a long time, what accuracy do the one-bit and two-bit predictors reach? (b) A core has a CPI of 0.4 with perfect prediction. One instruction in five is a branch, 3% of branches are mispredicted, and each costs 15 cycles. What's the real CPI? (c) Add a pattern of your own to `timing.py` that defeats `GShare`.
+
+### 11. Out of Order: Superscalar Machines
+
+A pipeline tops out at one instruction per cycle. To beat that, fetch and start several at once. A core that can is **superscalar**, and the number is its **width**. Current high-end cores can decode around eight or more per cycle.
+
+Width alone runs into dependencies quickly. Consider:
+
+```asm
+    lw   t0, 0(a0)      # A: misses the cache, takes 300 cycles
+    addi t0, t0, 1      # B: needs A
+    add  t1, a1, a2     # C: needs nothing above
+    sub  t2, t1, a3     # D: needs C
+```
+
+C and D have no reason to wait for A. An **in-order** core stalls them anyway. An **out-of-order** core looks ahead, finds work whose inputs are ready, and does it.
+
+#### The Kitchen
+
+Think of a busy restaurant. Orders are taken in sequence. In the kitchen, cooks start whatever they can: the salad doesn't wait for the roast. But plates go out in the order that tables were promised. An out-of-order core has the same three phases:
+
+1. **In order in:** fetch, predict, decode and rename.
+2. **Out of order inside:** each instruction waits in a **scheduler** until its inputs arrive, then goes to a free execution unit.
+3. **In order out:** results wait in a **reorder buffer** and become official, or **retire**, in program order.
+
+The last phase makes the trick invisible. If instruction 50 causes a page fault, the processor can show the operating system a clean state in which 1 to 49 happened and nothing after did, whatever was really going on inside. That's a **precise exception**, and operating systems depend on it.
+
+#### Register Renaming
+
+Look at this:
+
+```asm
+    mul  t0, a0, a1     # writes t0
+    sw   t0, 0(s0)
+    add  t0, a2, a3     # reuses the NAME t0 for something unrelated
+    sw   t0, 4(s0)
+```
+
+The `add` doesn't need anything from the `mul`. They only share a name, because the program ran out of register names or the compiler reused one. The hardware keeps a much larger pool of **physical registers**, often several hundred, and gives each new write a fresh one. **Register renaming** removes false dependencies and leaves only the real ones, where a value flows from producer to consumer.
+
+#### What Limits You
+
+With renaming, prediction and a window of hundreds of instructions, two things still hold a program back:
+
+- **The dependency chain.** If each step needs the previous result, no width helps. A linked list is the classic case: you can't fetch the next node until this one arrives.
+- **Cache misses.** At several instructions per cycle, a 300-cycle trip to DRAM is long enough to fill the reorder buffer. Then everything stops.
+
+You can see the first limit in ordinary code. Adding a list of floating-point numbers into one variable forms one long chain. Adding into four variables and combining at the end makes four independent chains, and may run several times faster. Compilers won't do that to floating-point code without permission, because it changes the rounding.
+
+#### More Than One Thread per Core
+
+If one thread can't fill a wide core, let two share it. **Simultaneous multithreading (SMT)**, which Intel markets as Hyper-Threading, keeps two sets of registers and mixes both threads' instructions. The system shows twice as many processors, but they share the execution units and caches, so the gain is a modest fraction, never double. Many current designs, including Apple's, leave it out and add more cores instead.
+
+> **Try It Yourself (5 mins):** Assume `lw` takes 4 cycles, everything else 1, unlimited width and perfect renaming. (a) What's the shortest time for A to D above? (b) Now for `lw t0` / `add t1, t0, t0` / `lw t2` / `add t3, t2, t2` / `add t4, t1, t3`, where the loads use unrelated addresses? (c) Which pairs in the renaming example are true dependencies?
+
+### 12. Speculation and Its Shadow: Spectre
+
+Prediction and out-of-order execution add up to **speculation**: doing work before knowing whether it's wanted. When a guess is wrong, the core discards the results. Registers and memory look as if nothing happened, and for decades everyone considered that good enough.
+
+In January 2018, researchers published two families of attacks, **Meltdown** and **Spectre**, that showed it wasn't. The contract covers registers and memory. It says nothing about *timing*. Discarded work still leaves footprints, mainly in the cache. If a mistaken load pulled a line into the cache, that line stays there, and loading it later is measurably faster. Information leaks through the clock on the wall.
+
+#### The Idea, in Outline
+
+Here's the kind of code involved. It's perfectly correct:
+
+```c
+if (index < array_length)
+    value = table[array[index] * 128];
+```
+
+Suppose the branch predictor has learned that `index` is usually in range. Now an attacker supplies a huge one. While the comparison is still waiting for `array_length` to arrive, the core speculates: it reads a byte beyond the array and uses it to choose which line of `table` to load. The check then fails, and the work is thrown away. But one line of `table` is now in the cache, and *which* line depends on the secret byte. Anyone who can time accesses to `table` can tell.
+
+No rule was broken. The program checked its bounds. The processor kept its architectural promise. The gap is between the two.
+
+- **Meltdown** let user programs on affected processors, mostly Intel's, speculatively read kernel memory. It was fixed by giving the kernel its own page tables, and then in newer hardware.
+- **Spectre** is a class rather than one bug. Variant 1 is the bounds check above. Variant 2 trains the predictor for *indirect* jumps, so that a victim speculatively runs code the attacker picks.
+
+Because the cause is the design itself, it keeps coming back. In September 2026, for example, researchers at VUSec and Scuola Superiore Sant'Anna published Branch Target Reuse, a variant 2 relative aimed at just-in-time compilers.
+
+#### What It Means for You
+
+- **Keep up with updates.** Defenses arrive as microcode, kernel patches and compiler changes. On Linux, `grep . /sys/devices/system/cpu/vulnerabilities/*` prints the status of each known issue.
+- **Keep secrets out of shared address spaces.** Browsers now put different sites in different processes, partly for this reason.
+- **Don't let running time depend on secrets.** Cryptographic code avoids secret-dependent branches and table lookups. That's called **constant-time** programming, and it's one more reason to use a well-reviewed library.
+- **Expect a bill.** Mitigations cost some speed, mostly in code that enters the kernel often.
+
+This guide stops at the concept. *The "Pro Enough" Cybersecurity Primer* has the wider picture of defending systems.
+
+> [!IMPORTANT]
+> A **side channel** is any leak through behavior instead of output: time, power, sound, cache contents. When you design something that handles secrets, ask what an observer could *measure*, as well as what they could read.
+
+> **Try It Yourself (4 mins):** (a) Why doesn't clearing `value` after the failed check help? (b) This function compares a password guess with the real one and returns at the first different character. What does it leak, and how would you fix it? (c) If you have a Linux machine, run the `grep` above and find one entry that says "Not affected" and one that says "Mitigation."
+
+### 13. Caches, Worked with Real Addresses
+
+Main memory is about a hundred times slower than the core. A **cache** is a small, fast memory that keeps copies of what you used recently. It works because programs are creatures of habit:
+
+- **Temporal locality:** if you used something, you'll probably use it again soon.
+- **Spatial locality:** if you used something, you'll probably want its neighbors.
+
+It's the books on your desk against the library across town. You keep out the ones you're using, and when you go to the library, you bring back the whole shelf.
+
+#### Lines, Sets and Ways
+
+Caches move data in fixed-size chunks called **lines**. 64 bytes is most common, and Apple's chips use 128. Load one byte and the whole line comes along.
+
+Where can a line go? If anywhere, the hardware would have to search everywhere. If only one place, two popular lines might fight over it. Real caches compromise: the address picks a **set**, and the line may sit in any of that set's few **ways**. An 8-way cache is **8-way set-associative**.
+
+So the hardware cuts each address into three pieces:
+
+- **Offset:** which byte within the line.
+- **Index:** which set to look in.
+- **Tag:** everything else, stored next to the data to show which line is really there.
+
+![An address split into tag, index and offset. The index selects one set of a two-way cache. Both stored tags are compared with the address's tag at once, and a match selects the data.](figures/cache.svg)
+
+*Figure 6. Looking up `0x80001234` in a 1 KiB, two-way cache with 16-byte lines. Both ways of set 3 are checked at the same time.*
+
+#### Do One by Hand
+
+Our cache holds 1,024 bytes in 16-byte lines, with 2 ways. That makes $1024 / 16 = 64$ lines, in $64 / 2 = 32$ sets. The offset needs $\log_2 16 = 4$ bits, and the index $\log_2 32 = 5$ bits. The tag is the remaining 23.
+
+Take `0x80001234`. The lowest hex digit is the offset: 4. The bits above it are `0x8000123`. The lowest five bits of that are `00011`, so the index is 3. What's left is the tag, `0x400009`.
+
+Now follow five loads through an empty cache:
+
+| Address | Tag | Set | Result | Why |
+| :--- | :--- | :---: | :--- | :--- |
+| `0x80001234` | `0x400009` | 3 | miss | First visit (**compulsory** miss) |
+| `0x80001238` | `0x400009` | 3 | **hit** | Same line. Spatial locality at work |
+| `0x80003230` | `0x400019` | 3 | miss | Different line, same set. Takes the second way |
+| `0x80005234` | `0x400029` | 3 | miss | Set is full. Evicts the oldest, `0x400009` |
+| `0x80001234` | `0x400009` | 3 | miss | It was just evicted (**conflict** miss) |
+
+Four misses in five loads, with 61 of the 64 lines empty. That's what a conflict looks like: the cache wasn't full, the *set* was. The third kind, a **capacity** miss, happens when you use more data than the cache holds.
+
+The choice of whom to evict is the **replacement policy**. Ours is **least recently used (LRU)**. Real caches with many ways use cheaper approximations.
+
+> [!NOTE]
+> **Powers of two can bite.** Addresses that are exactly 4,096 bytes apart often land in the same set. Walk down a column of a matrix whose rows are a large power of two long, and you may use a handful of sets while the rest sit empty. If a loop gets mysteriously slow at size 4,096 and is fine at 4,100, this is why.
+
+> **Try It Yourself (8 mins):** A 32 KiB, 8-way cache has 64-byte lines. (a) How many sets? How many offset, index and tag bits for a 32-bit address? (b) Split `0x1000F2C4`. (c) How far apart are two addresses that share a set and an offset? (d) Check with `Cache(32768, 64, 8).split(0x1000F2C4)` from `code/thimble/cache.py`.
+
+### 14. Living with Caches: Levels, Writes and Friendly Code
+
+#### More Than One Level
+
+Small memories are fast and big ones are slow, so chips stack them. A typical core has separate **L1** caches for instructions and data (tens of kilobytes up to a couple hundred), a larger **L2**, and often a shared last-level cache of many megabytes. Here are the numbers this Mac reports for each of its two kinds of core:
+
+| M5 Max | "Super" cores (6) | "Performance" cores (12) |
+| :--- | :--- | :--- |
+| L1 instruction | 192 KB | 128 KB |
+| L1 data | 128 KB | 64 KB |
+| L2, shared by a cluster of 6 | 16 MB | 8 MB |
+| Line size | 128 bytes | 128 bytes |
+
+The figure of merit is **average memory access time (AMAT)**:
+
+$$ \text{AMAT} = \text{hit time} + \text{miss rate} \times \text{miss penalty} $$
+
+It nests. Suppose L1 takes 4 cycles and misses 5% of the time, L2 takes 14 more and misses 20% of what reaches it, and DRAM takes 300 more:
+
+$$ \text{AMAT} = 4 + 0.05 \times (14 + 0.20 \times 300) = 4 + 0.05 \times 74 = 7.7\ \text{cycles} $$
+
+Now let the L1 miss rate go from 5% to 10%. AMAT becomes 11.4, almost half as slow again. A "95% hit rate" sounds excellent, and going to 90% sounds like a small slip. In a cache, **count the misses, not the hits**.
+
+#### What About Writes?
+
+When you store to a line in the cache, does memory get updated right away?
+
+- **Write-through:** yes, every time. Simple, but it floods the next level.
+- **Write-back:** no. Mark the line **dirty** and write it out when it's evicted. Nearly every modern data cache works this way.
+
+If the line isn't in the cache, most designs fetch it first and then write to it. That's **write-allocate**.
+
+#### Prefetching
+
+Hardware watches your access pattern. After a few misses in a steady sequence, it starts fetching ahead of you. Walk through an array and the data is usually there before you ask. Follow pointers scattered around memory, and the prefetcher has nothing to go on. That's why arrays beat linked lists so badly in practice, even where the textbook says they tie.
+
+#### The Famous Loop
+
+C stores a matrix row by row. Here's the same sum twice:
+
+```c
+for (int r = 0; r < N; r++) for (int c = 0; c < N; c++) s1 += m[r][c];   // along rows
+for (int c = 0; c < N; c++) for (int r = 0; r < N; r++) s2 += m[r][c];   // down columns
+```
+
+On Thimble, with the little cache from Section 13 and a 20-cycle miss penalty:
+
+```text
+Cache: 64 x 64 matrix of words, 1 KiB two-way cache, 16-byte lines
+  by rows     1024 misses in 4096  miss rate 25%  45522 cycles  CPI 2.19
+  by columns  4096 misses in 4096  miss rate 100%  106962 cycles  CPI 5.14
+```
+
+By rows, each miss brings in four numbers and three get used for free. By columns, each step lands on a different line, and by the time you come back for a line's second number, it's long gone. Section 36 runs this on the real machine, where the gap is far wider.
+
+#### A Short List of Habits
+
+1. **Go through memory in order.** Make the innermost loop the one that moves one element at a time.
+2. **Keep hot data together.** If a loop needs one field out of a big struct, store that field in its own array.
+3. **Work in blocks.** Process data in pieces that fit in the cache, and finish each before moving on. For matrices, that's called **tiling** or blocking.
+4. **Use smaller types.** Half the bytes means half the misses.
+5. **Prefer arrays** unless you have a measured reason not to.
+
+> **Try It Yourself (7 mins):** (a) L1 takes 3 cycles and misses 8% of the time. Memory takes 200 more. What's the AMAT? An L2 that takes 12 cycles and catches 75% of L1's misses is added. Now what? (b) An array of 1,000 structs of 64 bytes each has a 4-byte `price` field. How many 64-byte lines do you touch to sum the prices? How many with prices in their own array? (c) Change the cache in `timing.py` to 32-byte lines at the same total size. Predict both miss rates, then run it.
+
+### 15. Many Cores, One Truth: Coherence
+
+Give each core its own cache and you have a new problem. Core 0 and core 1 both have a copy of `x`. Core 0 stores 5 into its copy. What does core 1 see?
+
+If the answer were "the old value, for as long as it likes," shared memory would be useless. Hardware promises **cache coherence**: for any single location, all cores agree on one order of writes, and a write eventually becomes visible to everyone.
+
+#### Single Writer or Many Readers
+
+The rule behind every protocol is simple. At any moment, a line may have **one core that can write it, or any number that can read it, but not both.** Before writing, a core must get everyone else to throw away their copies. The classic protocol gives each line one of four states and is named after them, **MESI**:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    Invalid --> Exclusive: read, nobody else has it
+    Invalid --> Shared: read, others have it
+    Exclusive --> Modified: write (silent)
+    Shared --> Modified: write (invalidate others)
+    Exclusive --> Shared: another core reads
+    Modified --> Shared: another core reads (send data)
+    Shared --> Invalid: another core writes
+    Modified --> Invalid: another core writes
+    Exclusive --> Invalid: another core writes
+```
+
+*Figure 7. The main MESI transitions for one line in one core's cache. Exclusive exists so that private data can be written without telling anybody.*
+
+- **Modified:** mine alone, and newer than memory.
+- **Exclusive:** mine alone, same as memory.
+- **Shared:** others may have it too. Read only.
+- **Invalid:** nothing useful here.
+
+Small systems keep caches in step by broadcasting requests for all to hear, called **snooping**. Large ones keep a **directory** that records who has what.
+
+#### The Cost of Sharing
+
+Moving a modified line from one core to another takes tens of nanoseconds or more, in the same range as a trip to memory. A counter that every thread updates makes its line bounce from core to core, and the cores mostly wait in line. This is why adding threads can make a program *slower*. The cure is almost always to share less: give each thread its own counter and add them up at the end.
+
+#### False Sharing
+
+Coherence works on lines, not variables. If two threads write two *different* variables that happen to sit in the same line, the hardware can't tell the difference. The line bounces just as hard. This is **false sharing**, and nothing in the source code hints at it.
+
+`code/c/false_sharing.c` runs two threads, each adding to its own counter 100 million times. The only thing that changes is the distance between the counters:
+
+```text
+@@FALSE@@
+```
+
+Below 128 bytes, the counters share one of this machine's 128-byte lines. The usual fix is to push them apart:
+
+```c
+struct counter {
+    _Alignas(128) long value;     // 64 is enough on most x86-64 PCs; 128 is safe on both
+};
+```
+
+C++ offers `std::hardware_destructive_interference_size` for this, where the library supports it. Rust programmers often reach for a cache-padded wrapper from a crate.
+
+> [!CAUTION]
+> Coherence is about **one** location at a time. It doesn't promise that writes to *different* locations appear in the order you wrote them. That's the next section, and mixing the two up causes real bugs.
+
+> **Try It Yourself (6 mins):** Two cores start with line L invalid. Give the MESI state in each core after each step: core 0 reads L, core 1 reads L, core 0 writes L, core 1 reads L, core 1 writes L. (b) An `int hits[8]` array has one slot per thread. How many cache lines does it use, and what's the likely problem? (c) Find your machine's line size, then change `LOOPS` in the program and rerun it. Does the step appear where you expect?
+
+### 16. Memory Ordering: When "Before" Isn't
+
+Two threads. All variables start at 0:
+
+```text
+Thread 1              Thread 2
+x = 1                 y = 1
+r1 = y                r2 = x
+```
+
+Can both `r1` and `r2` end up 0? Try every way of interleaving the four steps. Whichever thread goes second must see the other's write. So it's impossible. Except that it happens, on every mainstream processor.
+
+#### Store Buffers
+
+A store may have to wait for its cache line to arrive. The core won't sit around, so it puts the value in a private **store buffer** and moves on. Its next load can finish before that store becomes visible to anyone else. If both cores do this, both loads read 0. From the outside, each core has apparently swapped its two instructions.
+
+Here's that test run a million times on an M5 Max, along with a second one, where a thread writes `data` and then `flag`, and another reads `flag` and then `data`:
+
+```text
+@@ORDERING@@
+```
+
+The first line shows it really does happen. The rare "message passing" surprise is nastier: the reader saw the flag go up, and then read *old* data. The second line of each pair uses stronger operations, and the surprises are gone. (Not seeing a surprise isn't proof that it can't occur. The language standard is what guarantees it.)
+
+#### Models: Who Promises What
+
+A **memory model** is the part of the contract that says which reorderings are allowed.
+
+| Model | Promise | Who |
+| :--- | :--- | :--- |
+| **Sequential consistency** | As if all threads' steps were shuffled into one list | What you'd naively expect. No mainstream CPU gives it by default |
+| **Total store order (TSO)** | Only a store followed by a load of another address may appear swapped | x86-64 |
+| **Weak ordering** | Most reorderings allowed unless you forbid them | Arm64, RISC-V |
+
+This is why code that "always worked" on a PC may fail on an Arm machine. The bug was there all along. The PC was hiding it.
+
+And the compiler reorders too, sometimes far more boldly than the hardware. So the promise you want is from your *language*.
+
+#### The Rule That Keeps You Sane
+
+Modern C, C++, Rust, Java and Go share one bargain. A **data race** is when two threads access the same location at the same time, at least one of them writes, and nothing synchronizes them. **If your program has no data races, it behaves as if it were sequentially consistent.** In C and C++, a data race is undefined behavior, and all bets are off.
+
+In practice:
+
+1. **Use locks, channels, or a thread-safe library.** Unlocking and then locking carries all earlier writes across. You get the ordering for free.
+2. **For a simple flag or counter, use atomics** with their default ordering, which is sequentially consistent.
+3. **To publish data through a flag,** the pair to know is **release** and **acquire**:
+
+```c
+data = 42;                                                    // ordinary write
+atomic_store_explicit(&ready, 1, memory_order_release);       // everything above is visible first
+
+while (!atomic_load_explicit(&ready, memory_order_acquire)) {}  // once we see 1...
+use(data);                                                    // ...we also see 42
+```
+
+4. **Never use `volatile` for this.** In C and C++ it's meant for device registers. It provides neither atomicity nor ordering between threads.
+
+Anything weaker than that is for specialists, with a proof and a testing tool in hand.
+
+> **Try It Yourself (5 mins):** (a) List all six interleavings of the four steps at the top and confirm that none gives `r1 == r2 == 0`. (b) In the message-passing test, which outcome is the bad one, and which of the two threads could be to blame? (c) Run `ordering.c` on a different machine if you have one. On x86-64, which of the relaxed tests should still show surprises?
+
+### 17. DRAM: The Slow, Enormous Shelf
+
+At the bottom of the cache hierarchy sits main memory. Its **bandwidth** has grown enormously over the years. Its **latency** has barely moved. Understanding why takes one look inside.
+
+#### Rows, Columns and One Open Page
+
+A DRAM chip is a set of **banks**. Each bank is a grid of cells: one transistor and one capacitor per bit. You can't read a single cell directly. Instead:
+
+1. **Activate** a row. Its thousands of tiny charges spill onto the column wires, and sense amplifiers catch and amplify them into a **row buffer**. This destroys the stored charge, but the amplifiers write it back.
+2. **Read** the columns you want from the row buffer.
+3. **Precharge** the bank before opening a different row.
+
+Each of those steps takes in the neighborhood of 15 nanoseconds, a figure set by long wires and tiny charges. That gives three cases:
+
+| Situation | Steps | Rough time inside the DRAM |
+| :--- | :--- | :--- |
+| Row already open (**row hit**) | read | 15 ns |
+| Bank idle | activate, read | 30 ns |
+| Wrong row open (**row conflict**) | precharge, activate, read | 45 ns |
+
+By the time the request has traveled through the caches, waited in a queue at the **memory controller**, and come back, a full miss costs a program around 100 ns.
+
+So even "random access memory" prefers sequential access. A run of neighbors opens a row once and streams from it.
+
+#### Bandwidth: Many Lanes
+
+You can't shorten the trip much, but you can widen the road. Transfers come in **bursts**, enough to fill a cache line. Different banks work at the same time. And systems have several independent **channels**. A quick estimate: a 64-bit-wide DDR5 module at 6,000 million transfers per second moves $8 \times 6000 \times 10^6 = 48$ GB/s, and two of them give 96 GB/s. The M5 Max used in this guide is rated by Apple at up to 614 GB/s, thanks to a very wide memory interface shared with its GPU.
+
+A single thread that chases pointers gets almost nothing from that. One 128-byte line every 100 ns is only 1.3 GB/s. **Bandwidth needs parallel requests.** Prefetchers, out-of-order cores and multiple threads provide them, as long as your code allows.
+
+$$ \text{requests in flight} = \frac{\text{bandwidth} \times \text{latency}}{\text{line size}} $$
+
+This is **Little's law** from queueing theory, wearing a hardware hat. To use 96 GB/s at 100 ns with 64-byte lines, you need 150 requests outstanding at any moment.
+
+#### Refresh and Errors
+
+The capacitors leak, so the controller refreshes every row many times per second, and the memory is briefly unavailable while it does. Bits also occasionally flip, from particles, wear or plain bad luck. Servers use **ECC** memory, which stores extra bits so that a single flipped bit can be corrected and most larger errors detected. DDR5 chips also do some correction internally, but that isn't the same as end-to-end ECC between the memory and the processor.
+
+Repeatedly activating one row can disturb its neighbors enough to flip their bits. That's **Rowhammer**, first described publicly in 2014, and memory makers have been adding countermeasures since.
+
+*The "Pro Enough" Guide to Modern GPU Design* goes further, with the wider and hotter kinds of memory that GPUs use.
+
+> **Try It Yourself (5 mins):** (a) Ten reads go to the same row of an idle bank. Then ten reads alternate between two rows of one bank. Using the table's times, with one request at a time, compare the totals. (b) What bandwidth does a pointer-chasing loop get with 64-byte lines and 80 ns latency? (c) How many requests must be in flight to use 200 GB/s at 100 ns with 128-byte lines?
