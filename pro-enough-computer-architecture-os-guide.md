@@ -969,3 +969,663 @@ Repeatedly activating one row can disturb its neighbors enough to flip their bit
 *The "Pro Enough" Guide to Modern GPU Design* goes further, with the wider and hotter kinds of memory that GPUs use.
 
 > **Try It Yourself (5 mins):** (a) Ten reads go to the same row of an idle bank. Then ten reads alternate between two rows of one bank. Using the table's times, with one request at a time, compare the totals. (b) What bandwidth does a pointer-chasing loop get with 64-byte lines and 80 ns latency? (c) How many requests must be in flight to use 200 GB/s at 100 ns with 128-byte lines?
+
+## Part 3: The Operating System
+
+### 18. Kernel and User: Who's Allowed to Do What
+
+Put two programs on the processor from Part 1 and trouble starts at once. Either could overwrite the other's memory, talk to the disk directly, or loop forever and never give the machine back. Good manners won't fix that. It takes hardware.
+
+The **kernel** is the part of the operating system that stays in charge. Everything else, including your shell, your browser and most of what people call "the operating system," runs as ordinary programs. The processor enforces the line between them with **privilege levels**:
+
+| | Kernel level | User level | Also |
+| :--- | :--- | :--- | :--- |
+| RISC-V | S (supervisor) | U (user) | M (machine) below the kernel, for firmware |
+| Arm64 | EL1 | EL0 | EL2 for hypervisors, EL3 for secure firmware |
+| x86-64 | ring 0 | ring 3 | extra modes for hypervisors and firmware |
+
+In user mode, instructions that would let you take over are forbidden: changing the page tables, turning off interrupts, talking to devices. Try one and the processor stops you and calls the kernel.
+
+#### Three Ways into the Kernel
+
+There's no door that user code can open to "become" the kernel. There's only a **trap**: the hardware switches to the privileged level *and* jumps to an address the kernel chose earlier, in one indivisible step. Three kinds of events cause one:
+
+| Kind | Caused by | Examples | Afterward |
+| :--- | :--- | :--- | :--- |
+| **System call** | The program asks, on purpose | open a file, send data, exit | Continue after the instruction |
+| **Exception** (or fault) | The current instruction went wrong | bad address, page not present, illegal instruction | Fix it and retry, or kill the program |
+| **Interrupt** | Something outside, unrelated to this instruction | timer, network card, key press | Continue as if nothing happened |
+
+On RISC-V, with the details of machine mode that Thimble uses, a trap does the following:
+
+1. Saves the current `pc` in `mepc`.
+2. Records the reason in `mcause`, and any bad address in `mtval`.
+3. Remembers the old privilege level and interrupt setting in `mstatus`, then turns interrupts off.
+4. Sets `pc` to the address in `mtvec`.
+
+That's all. It doesn't save registers or switch stacks. The kernel's first instructions do that, very carefully. When it's done, `mret` undoes the steps: it restores the privilege level and jumps to `mepc`.
+
+#### The Timer Is the Crown Jewel
+
+Of all interrupts, one makes operating systems possible. Before starting a program, the kernel sets an alarm. When it goes off, the hardware traps into the kernel, *whether the program likes it or not*. A program stuck in an infinite loop still loses the processor, a few milliseconds later. This is **preemption**. Early personal computers often lacked it, and one frozen app meant reaching for the power switch.
+
+#### How Much Goes in the Kernel?
+
+- A **monolithic** kernel puts drivers, file systems and networking all inside. It's fast, but a bug anywhere can bring down everything. Linux works this way, with loadable modules.
+- A **microkernel** keeps only the minimum (memory, threads, messages) and runs the rest as ordinary processes. It's better isolated, with more crossing back and forth. seL4 and QNX are examples.
+- **Hybrid** designs mix the two. The kernels of macOS and Windows both get this label. Section 37 compares them.
+
+> **Try It Yourself (5 mins):** (a) Classify each as system call, exception or interrupt: division by zero on x86-64, a packet arriving, `read()`, a store to a read-only page, the scheduler's alarm. (b) Why must changing privilege and jumping to the kernel's address happen in one step? (c) What could a malicious program do if it could turn off interrupts?
+
+### 19. System Calls: Asking Nicely
+
+A **system call** is a function call across a guarded border. You put a number and some arguments in agreed registers and execute a special instruction. The kernel looks up the number in a table, checks everything, does the work, and returns a result.
+
+| | Instruction | Number goes in | Arguments |
+| :--- | :--- | :--- | :--- |
+| Linux on RISC-V | `ecall` | `a7` | `a0`–`a5` |
+| Linux on Arm64 | `svc #0` | `x8` | `x0`–`x5` |
+| Linux on x86-64 | `syscall` | `rax` | `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` |
+
+You rarely write that yourself. The C library wraps each call in a normal function, and `printf` collects text in a buffer and calls `write` now and then. Linux promises to keep its numbers stable forever. macOS and Windows don't: there you're expected to go through the system library.
+
+#### Never Trust a Pointer
+
+Say a program calls `write(fd, buffer, length)`. The kernel can read *all* of memory. If it just copied from whatever address it was handed, a program could ask it to print the kernel's own secrets. So before the kernel touches a pointer from user space, it checks that the whole range belongs to the caller. The check has to survive nasty cases: a range that starts inside and ends outside, or a length so large that `buffer + length` wraps around to a small number.
+
+You'll write this check for Bobbin in Section 35, where a hostile program tests it. Here's the heart of it:
+
+```asm
+    bltu a0, t0, bad_pointer    # starts below its memory?
+    bgeu a0, t1, bad_pointer    # starts past the end?
+    sub  t1, t1, a0             # bytes left before the end
+    bgtu a1, t1, bad_pointer    # longer than that?
+```
+
+It never computes `a0 + a1`, so nothing can overflow.
+
+#### What Does It Cost?
+
+`code/c/switch_cost.c` times a plain function call, a trivial system call, and a byte bounced between two processes:
+
+```text
+@@SWITCH@@
+```
+
+A system call costs a hundred times more than a function call, or worse. The crossing itself is only part of it: saving state, security mitigations and cooled-off caches all contribute. This explains a lot of everyday design:
+
+- **Buffering.** Reading a file one byte per `read` is painfully slow. Read 64 KB at a time.
+- **The vDSO.** On Linux, asking for the time usually doesn't enter the kernel at all. The kernel shares a page with the needed data, and a library function reads it directly.
+- **Batching.** Linux's `io_uring` lets a program queue many requests in shared memory and submit them in one call, or sometimes none.
+
+#### Watching a Program Talk
+
+Tracing system calls is one of the best debugging tricks there is, because it shows what a program really did. On Linux:
+
+```bash
+strace -f -o trace.txt ./myprogram    # every call, with arguments and results
+strace -c ./myprogram                 # just a summary table
+```
+
+On macOS, `sudo fs_usage -w -f filesys myprogram` shows file activity live. Its `dtruss` tool resembles `strace` but is restricted by System Integrity Protection. On Windows, Process Monitor from Microsoft's Sysinternals fills the same role.
+
+"File not found, but it's right there!" is usually solved in ten seconds: search the trace for `ENOENT` and see which path it *actually* tried.
+
+> **Try It Yourself (5 mins):** (a) If a system call costs 100 ns, how long do the calls alone take to read a 100 MB file one byte at a time? In 64 KB chunks? (b) Why is `if (buffer + length <= end)` a dangerous check? Give an example with 32-bit numbers. (c) On Linux, run `strace -c ls`. Which call is made most often?
+
+### 20. Virtual Memory: Everyone Gets Their Own Map
+
+Print the address of a variable in two running programs and you may well see the same number. Yet they don't collide. Neither address is real. Each is a **virtual address**, which the hardware translates to a **physical address** on every single access, using a map private to each process.
+
+It's the best trick in the whole subject, because one mechanism delivers so much:
+
+- **Isolation.** A program can't name another's memory, let alone read it.
+- **Simplicity.** Every program sees the same tidy layout, no matter where its pieces really are.
+- **Protection.** Each page has permissions. Code can be readable and executable but not writable. Data can be writable but not executable.
+- **Sharing.** One physical copy of a library can appear in hundreds of processes.
+- **Laziness.** Memory can be promised now and found later (Section 21).
+
+#### Pages and Page Tables
+
+Mapping individual bytes would need a map larger than memory. So memory is divided into **pages**: 4 KiB on x86-64 and usually on RISC-V and Arm64, and 16 KiB on Apple's chips. The low bits of an address, the **offset**, pass through unchanged. Only the page number is translated.
+
+The map is a **page table**. A flat one for a 32-bit space would need about a million entries per process, mostly empty. So it's a tree: the first level points to second-level tables, and those exist only for regions in use. RISC-V's 32-bit scheme, **Sv32**, has two levels:
+
+![Two-level Sv32 address translation. The top 10 bits of the virtual address index the root table, the next 10 bits index the second table, and the bottom 12 bits are copied as the offset.](figures/sv32.svg)
+
+*Figure 8. Translating `0x00403A10` with Sv32. Each table is exactly one page: 1,024 entries of 4 bytes.*
+
+Each **page table entry** holds a physical page number and flags: valid, readable, writable, executable, user-accessible, accessed and dirty.
+
+`code/sims/paging.py` does the walk from Figure 8:
+
+```text
+virtual 0x00403a10 -> VPN[1]=0x1 VPN[0]=0x3 offset=0xa10
+  level 1: entry 0x1 at 0x81000004 holds 0x20400401
+  level 0: entry 0x3 at 0x8100100c holds 0x20010817
+physical 0x80042a10
+virtual 0x00800000
+  level 1: entry 0x2 at 0x81000008 holds 0x00000000
+page fault
+```
+
+To read an entry by hand, drop the low 10 bits (flags and spare bits) to get the page number, then multiply by 4,096. `0x20010817 >> 10` is `0x80042`, so the page starts at `0x80042000`. The flags `0x17` are binary `10111`: user, writable, readable, valid. Not executable.
+
+64-bit systems do the same with more levels. Four levels on x86-64 cover 256 TiB of virtual space, and newer processors add an optional fifth.
+
+#### The TLB: A Cache for the Map
+
+Four table reads for each memory access would be ruinous. So the processor remembers recent translations in a **translation lookaside buffer (TLB)**: a small, very fast cache of page numbers. Nearly every access hits. A miss makes the hardware walk the tables, whose entries are often in the ordinary caches.
+
+The TLB covers only a limited **reach**: with 2,000 entries and 4 KiB pages, about 8 MB. Programs that hop around a much larger area suffer TLB misses *on top of* cache misses. **Huge pages** (2 MiB on x86-64) help, because each entry covers 512 times as much. Databases and virtual machines use them for this reason.
+
+When the kernel changes a mapping, stale TLB entries must be thrown out, on every core that might have one. That interruption is a **TLB shootdown**, and it's one hidden cost of unmapping memory in a program with many threads.
+
+> [!NOTE]
+> **Switching processes** means pointing the hardware at another root table: `satp` on RISC-V, `cr3` on x86-64, `ttbr0` on Arm64. TLB entries are usually tagged with an address-space number, so the whole TLB needn't be flushed each time.
+
+> **Try It Yourself (7 mins):** (a) Split the virtual address `0x00C05123` into its Sv32 parts. (b) An entry holds `0x2000C40F`. Which physical page is it, and what are the permissions? The flag bits from bit 0 up are V, R, W, X, U. (c) How much memory do page tables take for a process that uses one page of code at the bottom of a 32-bit address space and one page of stack at the top? Compare with a flat table.
+
+### 21. Page Faults: Promises, Copies and Running Out
+
+When translation fails, the hardware raises a **page fault** exception, and the kernel decides what it means. Often it isn't an error at all. It's the kernel's own trick coming due.
+
+| What happened | What the kernel does |
+| :--- | :--- |
+| First touch of memory you allocated | Finds a free page, fills it with zeros, maps it, retries (**demand paging**) |
+| First touch of a file mapped in memory | Reads that page of the file, or finds it already cached |
+| Write to a page shared since `fork` | Copies the page, then lets the write proceed (**copy-on-write**) |
+| Page was moved out to disk earlier | Reads it back (**swapping in**) |
+| Address you have no right to | Sends a signal: "segmentation fault" |
+
+The first four are invisible to your program, except in time. A fault that needs no disk is called **minor**. One that waits for storage is **major**, and thousands of times slower.
+
+#### Memory Isn't There Until You Touch It
+
+`code/c/page_faults.c` asks for 256 MiB, then writes one byte per page, twice:
+
+```text
+@@PAGEFAULTS@@
+```
+
+Asking was nearly free, because nothing was handed out. The first pass faulted exactly once per page. The second didn't fault at all. This is why a program's "virtual size" can be huge while its **resident set** (what's actually in RAM) is small. Watch the second number.
+
+It also means that success from `malloc` isn't a guarantee. Linux by default **overcommits**: it promises more than it has, betting that you won't use it all. If the bet fails, the **OOM killer** (out of memory) picks a process and ends it. "My server vanished with no error message" is often exactly that. Look for it in `dmesg`.
+
+#### Who Gets Evicted?
+
+When RAM fills up, something has to go. Clean pages from files can simply be dropped, since the disk has a copy. Dirty pages must be written out first. Which one should it be? The best victim is the page that won't be needed for the longest time. That's the **optimal** policy, and it requires seeing the future. Real systems look at the past instead.
+
+Follow the accesses `1 2 3 1 4 1 2 5 1 2 3 4` with room for three pages. With **LRU**, the first three are faults and the next `1` is a hit. Page 4 evicts 2, the least recently used. Then `1` hits, `2` evicts 3, `5` evicts 4, and so on. Here are the total faults:
+
+```text
+trace 1 2 3 1 4 1 2 5 1 2 3 4
+  FIFO     3 frames:  9  4 frames:  9
+  CLOCK    3 frames:  9  4 frames:  9
+  LRU      3 frames:  8  4 frames:  7
+  OPT      3 frames:  7  4 frames:  6
+```
+
+- **FIFO** evicts the oldest arrival, however popular. It has a famous flaw: on some patterns, *more* memory gives *more* faults. On `1 2 3 4 1 2 5 1 2 3 4 5`, our simulator counts 9 faults with three frames and 10 with four. That's **Belady's anomaly**.
+- **LRU** never does that. But tracking exact order on every access would cost too much.
+- **Clock** is the practical compromise. Pages sit in a circle, and the hardware sets each page's *accessed* bit when it's used. A hand sweeps around. If the bit is set, clear it and move on. If it's clear, evict. On a trace this tiny it does no better than FIFO, but with thousands of pages it approximates LRU well. Linux and others use more elaborate relatives with several lists.
+
+#### Thrashing
+
+LRU has a cliff too. Loop over four pages with room for three, and each page is evicted just before you need it: 20 accesses, 20 faults. With four frames it's 4. When the pages in active use, the **working set**, exceed memory, the machine spends its life moving pages and does almost no work. That's **thrashing**. A computer that suddenly becomes unusable with the disk busy is usually doing this. No clever policy saves you. Close something, or buy memory.
+
+> **Try It Yourself (7 mins):** (a) Work out FIFO by hand on the trace above with three frames and confirm the 9. (b) A minor fault takes 0.5 µs and a major one 100 µs. If one access in 100,000 is a major fault and a normal access takes 100 ns, how much slower is the average? (c) After `fork`, parent and child each write to 10 of the 1,000 pages they share. How many page copies are made, if the parent writes first and both touch the same 10 pages?
+
+### 22. Processes, Threads and the Switch
+
+A **process** is a running program with its own address space, open files and permissions. A **thread** is one flow of execution inside it, with its own registers and stack. Threads in a process share everything else.
+
+| | Shared by all threads in the process | One per thread |
+| :--- | :--- | :--- |
+| Memory | code, globals, heap | stack |
+| Processor state | – | registers, `pc` |
+| Kernel resources | open files, user identity, current directory | scheduling state |
+
+A process is a house, and threads are the people in it. They share a kitchen, which is convenient, and also the cause of every argument. Use threads when workers need to share a lot of data. Use processes when you want walls: a crash or break-in stays in one.
+
+#### A Life in Three States
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Ready: created
+    Ready --> Running: scheduler picks it
+    Running --> Ready: time slice over
+    Running --> Blocked: waits for I/O or a lock
+    Blocked --> Ready: the wait is over
+    Running --> [*]: exits
+```
+
+*Figure 9. The states of a thread. Only the scheduler moves a thread to Running. A blocked thread uses no processor time at all.*
+
+Most threads on your computer are **blocked** right now, waiting for a key, a packet or an alarm. That's healthy. Hundreds of processes at 1% load is normal.
+
+#### The Context Switch
+
+The kernel keeps a record for each thread, traditionally called the **process control block (PCB)**: saved registers, state, priority, page table, open files. Switching from A to B takes five steps:
+
+1. Something traps into the kernel: the timer, a system call or a device.
+2. Save A's registers in A's record.
+3. Choose B.
+4. Point the hardware at B's page table, if B is in another process.
+5. Load B's registers and return from the trap. The return goes to *B's* `pc`, not A's.
+
+Step 5 is the magic moment. The kernel enters as A and leaves as B, and neither one notices. You'll write this in Section 35, and it's about 70 lines, mostly loads and stores.
+
+The direct cost is a microsecond or so. The indirect cost can be larger, because B finds the caches and TLB full of A's things. The pipe test in Section 19 shows it: each round trip needs two switches and four system calls, @@TRIP@@.
+
+#### Making Processes
+
+Unix does it in two steps that look odd at first. `fork()` clones the current process. `exec()` replaces the current program with another. In between, the child can rearrange its own files and settings before the new program starts. That gap is how a shell implements `ls > out.txt`:
+
+```c
+pid_t pid = fork();
+if (pid == 0) {                                  // the child
+    int fd = open("out.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(fd, 1);                                 // standard output now goes to the file
+    execlp("ls", "ls", "-l", (char *)NULL);
+    _exit(127);                                  // only reached if exec failed
+}
+waitpid(pid, NULL, 0);                           // the parent waits
+```
+
+Copy-on-write makes `fork` cheap enough, since almost nothing is really copied. Windows uses a single `CreateProcess` call with many options, and Unix systems offer `posix_spawn` along the same lines.
+
+If the parent never calls `wait`, the finished child lingers as a **zombie**: just an entry holding its exit status. If the parent dies first, the child becomes an **orphan** and is adopted by the system's first process.
+
+> **Try It Yourself (6 mins):** (a) How many processes exist after `fork(); fork(); fork();`, counting the original? (b) Which state is each in: a shell at its prompt, a video encoder on a busy machine that's waiting for its turn, a program calling `sleep(10)`? (c) Threads A and B are in one process, and C is in another. Which switch should be cheaper, A to B or A to C? Why?
+
+### 23. Scheduling: Whose Turn Is It?
+
+More threads are ready than there are cores. Who goes next, and for how long? The **scheduler** decides thousands of times a second. There's no perfect answer, because the goals conflict:
+
+- **Turnaround time:** from arrival to completion. It matters for batch jobs.
+- **Response time:** from arrival to first getting the processor. It matters for anything with a person attached.
+- **Fairness:** nobody starves.
+- **Throughput:** more work per second, which means fewer switches.
+
+#### Work It by Hand
+
+Three jobs arrive close together: A at time 0 needs 8 units, B at time 1 needs 4, and C at time 2 needs 2.
+
+![Four timelines of the same three jobs. First come first served runs A, B, C in order. Shortest job first runs A, C, B. Shortest remaining time interrupts A for B and C. Round robin alternates.](figures/schedule.svg)
+
+*Figure 10. The same jobs under four policies. Letters and hatching mark the jobs.*
+
+Take **first come, first served**. A runs from 0 to 8, B to 12, C to 14. Turnaround is finish minus arrival: $8 - 0 = 8$, $12 - 1 = 11$ and $14 - 2 = 12$, for an average of 10.33. Response times are 0, 7 and 10, an average of 5.67. Little C needed two units and waited ten, stuck behind a big job. That's the **convoy effect**, and it's why supermarkets have express lanes.
+
+```text
+policy     timeline        turnaround  response
+FCFS       AAAAAAAABBBBCC       10.33      5.67
+SJF        AAAAAAAACCBBBB        9.67      5.00
+SRTF       ABCCBBBAAAAAAA        7.33      0.00
+RR q=2     AABBCCAABBAAAA        9.00      1.00
+RR q=1     ABACBACBABAAAA        9.33      0.33
+```
+
+- **Shortest job first (SJF)** helps a little, but once A has started, nobody can interrupt it.
+- **Shortest remaining time first (SRTF)** interrupts whenever someone is closer to finishing. It gives the best possible average turnaround. It also needs to know how long jobs will take, and can starve long ones forever.
+- **Round robin (RR)** gives each job a **time slice**, or quantum, in turn. It needs no predictions and nobody starves. Shorter slices mean quicker response and more switching overhead.
+
+Pick a slice too short and the machine does nothing but switch. If a switch costs 5 µs and a slice is 50 µs, overhead is $5/55 \approx 9\%$. At 5 ms it's 0.1%.
+
+#### What Real Systems Do
+
+Real schedulers notice behavior. A thread that sleeps often and runs briefly is probably interactive. One that always uses its full slice is probably crunching numbers.
+
+- **Priorities with adjustment.** Windows has priority levels from 0 to 31 and always runs the highest that's ready. For ordinary threads it raises the priority briefly after a wait ends or a window gets input, then lowers it one level per slice used.
+- **Fair sharing.** Linux tracks how much time each thread has had against its fair share. Since version 6.6, it has been moving from the older Completely Fair Scheduler to **EEVDF** (earliest eligible virtual deadline first). Threads owed time are *eligible*, and among those, the one with the earliest deadline runs. A thread that asks for short slices gets earlier deadlines, and so quicker response.
+- **Quality-of-service classes.** On Apple systems, a thread says what kind of work it's doing, from user-interactive to background. The scheduler uses that to choose both timing and the type of core.
+
+With multiple cores, each usually has its own queue, and idle cores **steal** work from busy ones. Moving a thread leaves its warm cache behind, so schedulers prefer to keep threads where they were.
+
+> [!TIP]
+> **`nice` is a polite request.** Running `nice -n 19 make` gives a big build the lowest ordinary priority, so your desktop stays smooth. It only matters when there's competition. On an idle machine, the build runs just as fast.
+
+> **Try It Yourself (8 mins):** (a) Jobs P (arrives 0, needs 3), Q (arrives 1, needs 5) and R (arrives 3, needs 1). Draw the timelines for FCFS and for RR with slice 2, and compute both averages. When a job arrives just as another is preempted, the newcomer joins the queue first. Check with `scheduler.py`. (b) What does RR turn into as the slice grows very large? (c) A high-priority thread waits for a lock held by a low-priority one, while a medium-priority thread keeps running. What goes wrong?
+
+### 24. Races and Locks
+
+Two threads both run `count++`. It looks like one step. It's three:
+
+```asm
+    lw   t0, 0(a0)      # read
+    addi t0, t0, 1      # add
+    sw   t0, 0(a0)      # write
+```
+
+If the threads read the same old value, both add 1 and both write the same result. One update vanishes. This is a **race condition**: the outcome depends on timing. `code/c/race.c` has four threads each add 1 a million times:
+
+```text
+@@RACE@@
+```
+
+Most of the plain updates were lost. Run it again and you'll get a different wrong answer. That's what makes races so nasty: they hide in testing, pass on your laptop, and appear in production under load.
+
+#### Mutual Exclusion
+
+The code that touches shared data is a **critical section**, and only one thread at a time may be in it. A **mutex** (short for mutual exclusion) enforces that:
+
+```c
+pthread_mutex_lock(&lock);      // wait here if someone else holds it
+locked++;
+pthread_mutex_unlock(&lock);
+```
+
+A mutex is the key to a single bathroom in a café. Hold it while you need to, return it promptly, and don't take it home.
+
+Three rules prevent most trouble:
+
+1. **Every access, every time.** Reading without the lock while someone else writes is still a race. A lock protects *data*, not code. Write a comment next to the data saying which lock guards it.
+2. **Keep it short.** No disk access, network calls or callbacks into unknown code while holding a lock.
+3. **Always release it,** including on error paths. C++'s `std::lock_guard`, Rust's guards and Python's `with lock:` do it for you.
+
+#### How Do You Build a Lock?
+
+You can't do it with ordinary loads and stores in any practical way, because "check that it's free" and "take it" have to happen together. Hardware provides **atomic instructions** for this:
+
+- **Compare-and-swap:** "if this location holds 0, make it 1, and tell me whether that worked," in one step.
+- **Load-reserved / store-conditional:** load a value and watch the address. The later store succeeds only if nobody touched it since. RISC-V and Arm64 both offer this, along with direct atomic operations.
+
+The simplest lock spins: try, and if it fails, try again. A **spinlock** is fine when the wait is a few dozen nanoseconds and the holder is running on another core. Otherwise it burns power doing nothing. A good mutex tries a fast atomic operation first and asks the kernel to put the thread to sleep only when there's contention. On Linux, the system call behind that is called **futex**. An uncontended lock therefore never enters the kernel and costs only a few to a few dozen nanoseconds.
+
+#### Atomics Without Locks
+
+For one counter or flag, use an atomic directly: `atomic_fetch_add(&atomic, 1)`. But atomics don't combine. Two atomic updates in a row aren't one atomic update of both. If two values must stay consistent with each other, use a lock.
+
+#### Let a Tool Find Them
+
+Compile with `-fsanitize=thread` on Clang or GCC, and **ThreadSanitizer** reports data races as the program runs, with both stack traces, even if nothing visibly went wrong. Use it on every threaded program you write in C or C++. In Rust, the compiler rejects data races in safe code before the program runs at all.
+
+> **Try It Yourself (6 mins):** (a) Two threads each run `count++` once, starting at 0. Write out an interleaving of the six instructions that ends with 1. (b) Four threads each do a million plain increments. What's the largest possible final value? (The smallest is a famous puzzle: it's only 2.) (c) Compile `race.c` with `-fsanitize=thread -g` and run it. Which line does it blame?
+
+### 25. Waiting Well: Condition Variables, Semaphores and Deadlock
+
+Locks keep threads apart. Often you also need them to *wait for something*: a queue to have work, a buffer to have space, a job to finish.
+
+#### Condition Variables
+
+Checking in a loop wastes a core. A **condition variable** lets a thread sleep until another says something changed. `code/c/queue.c` is the classic example, a **bounded buffer**: producers add items, consumers remove them, and there are only four slots.
+
+```c
+static void put(int v) {
+    pthread_mutex_lock(&lock);
+    while (count == SLOTS) pthread_cond_wait(&not_full, &lock);   // while, never if
+    buf[(head + count++) % SLOTS] = v;
+    pthread_cond_signal(&not_empty);
+    pthread_mutex_unlock(&lock);
+}
+```
+
+`pthread_cond_wait` does something subtle. It releases the lock *and* goes to sleep as one step, and takes the lock again before it returns. If those were separate, a signal could slip through the gap and the thread would sleep forever: a **lost wakeup**.
+
+Why `while` and not `if`? Being woken means "check again," not "it's true." Another thread may have grabbed the slot first, and the standard also allows wakeups for no reason at all. With two producers and two consumers and 200,000 items:
+
+```text
+consumed 10000100000, expected 10000100000
+```
+
+#### Semaphores
+
+A **semaphore** is a counter with waiting built in. `wait` takes one, sleeping while the count is zero, and `post` returns one. Start it at 10 and you have ten permits, which is perfect for "at most ten downloads at once." Start it at 0 and it becomes a signal that remembers being sent. Unlike a mutex, it has no owner: any thread may post. So use a mutex for protection and a semaphore for counting.
+
+#### Deadlock
+
+Thread 1 holds lock A and wants B. Thread 2 holds B and wants A. Both will wait until the end of time.
+
+```mermaid
+flowchart LR
+    T1["Thread 1"] -->|"wants"| B["Lock B"]
+    B -->|"held by"| T2["Thread 2"]
+    T2 -->|"wants"| A["Lock A"]
+    A -->|"held by"| T1
+```
+
+*Figure 11. A deadlock is a circle of waiting. Break any arrow and it's gone.*
+
+A deadlock needs four things at once: exclusive resources, holding one while waiting for another, no way to take one by force, and a circle. Remove any of them. The practical one is the circle: **give your locks an order, and always take them in that order.**
+
+A bank transfer shows it well. Locking "from" and then "to" deadlocks when Alex pays Priya while Priya pays Alex. Locking the account with the lower number first can't:
+
+```c
+void transfer(struct account *from, struct account *to, long amount) {
+    if (from == to) return;                            // locking twice would hang too
+    struct account *first  = from->id < to->id ? from : to;
+    struct account *second = from->id < to->id ? to : from;
+    pthread_mutex_lock(&first->lock);
+    pthread_mutex_lock(&second->lock);
+    from->balance -= amount;
+    to->balance += amount;
+    pthread_mutex_unlock(&second->lock);
+    pthread_mutex_unlock(&first->lock);
+}
+```
+
+Two relatives are worth naming. In **livelock**, threads keep reacting to each other and get nowhere, like two people dodging the same way in a corridor. In **priority inversion**, an important thread waits for a lock held by an unimportant one that never gets to run. The usual fix is **priority inheritance**: the holder temporarily borrows the waiter's priority. The Mars Pathfinder lander hit this bug in 1997, and engineers fixed it from Earth by turning inheritance on.
+
+> [!TIP]
+> **The easiest lock is none.** Share by sending messages. Give each piece of data one owner thread and talk to it through a queue. Many hard threading problems disappear when only one thread can touch the thing.
+
+> **Try It Yourself (6 mins):** (a) Change `while` to `if` in `take()` and describe a sequence of events that breaks it with two consumers. (b) Five philosophers sit at a round table with one fork between each pair, and each needs both neighbors' forks to eat. If everyone picks up the left fork first, what happens? Fix it with one rule. (c) How would you use a semaphore to make thread B wait until thread A has loaded a file?
+
+### 26. `malloc`: The Landlord of the Heap
+
+The kernel hands out memory in pages. Your program asks for 24 bytes here and 100 there. In between sits the **allocator**, an ordinary library that lives in your process. It gets big pieces from the kernel (with `mmap`, or `sbrk` on older designs) and rents out small ones.
+
+Its job sounds easy: keep track of what's free. The enemy is **fragmentation**. `code/sims/heap.py` is a small first-fit allocator. Each character below is 16 bytes, `#` used and `.` free:
+
+```text
+8 blocks of 100 bytes   ################################################################
+free every other one    ........########........########........########........########
+free bytes: 512, malloc(200) -> None
+free the rest           ................................................................  malloc(200) -> 16
+```
+
+Look at the third line. Half the heap is free, and a request for 200 bytes *fails*, because no single gap is big enough. That's **external fragmentation**. There's also **internal fragmentation**: each 100-byte request took 128 bytes, because of a 16-byte header and rounding up.
+
+When neighboring free blocks are merged (**coalescing**), the gaps heal, as the last line shows. Merging is the part people forget:
+
+```python
+        self.blocks[i][2] = True
+        for j in (i, i - 1):                               # merge with next, then previous
+            if 0 <= j < len(self.blocks) - 1 and self.blocks[j][2] and self.blocks[j + 1][2]:
+                self.blocks[j][1] += self.blocks.pop(j + 1)[1]
+```
+
+#### What Real Allocators Do
+
+Scanning a list is far too slow for a program that allocates millions of times a second. Modern allocators (the ones in glibc and macOS, and replacements such as jemalloc, tcmalloc and mimalloc) share a few ideas:
+
+- **Size classes.** Round requests to a few dozen standard sizes, and keep a separate pool for each. Any free slot in the right pool fits perfectly.
+- **Per-thread caches.** Each thread has a private stash, so most calls take no lock.
+- **Big requests go straight to the kernel** as their own mapping, and return to it when freed.
+
+The kernel has its own version for its own objects, called a **slab allocator**.
+
+This explains something that puzzles many people: free a lot of memory and the process often doesn't shrink. The allocator keeps pages to reuse, and one live object can hold on to an entire page.
+
+#### The Classic Crimes
+
+| Crime | What happens |
+| :--- | :--- |
+| **Leak:** never freed | Memory grows until something gives |
+| **Use after free** | You read or write someone else's new data |
+| **Double free** | The allocator's bookkeeping is corrupted |
+| **Overflow** past the end | You damage a neighbor, and the crash comes later, elsewhere |
+
+The last three are the source of a large share of serious security holes in C and C++ programs. **AddressSanitizer** (`-fsanitize=address`) catches them at the moment they happen. *The "Pro Enough" Guide to C* covers its use in Section 29. Languages with garbage collection or ownership rules, such as Rust, rule most of them out.
+
+> [!TIP]
+> **An arena is often the answer.** If many objects die together (everything for one web request, one frame of a game, one file being parsed), allocate them by bumping a pointer through one big block, then free the whole block at once. It's the fastest allocator there is, and it can't leak piecemeal.
+
+> **Try It Yourself (6 mins):** (a) In `heap.py`, how many bytes does `malloc(1)` really use? `malloc(113)`? (b) Remove the coalescing loop and run the demo. What does the last line say now? (c) Change first fit to **best fit** (the smallest gap that works) and find a sequence of requests where it does worse.
+
+### 27. Talking to Devices: I/O, DMA and Storage
+
+A processor that can't reach a disk, screen or network is a very expensive heater. Devices connect in one of the plainest ways imaginable: they pretend to be memory. Certain physical addresses lead to a device's **registers** instead of RAM. Store a byte at the right address and it goes out of a serial port. This is **memory-mapped I/O (MMIO)**, and it's how Thimble prints:
+
+```asm
+    li   a1, 0x10000000     # the UART
+    sb   t0, 0(a1)          # storing to it prints the character
+```
+
+In C, device registers are the proper job for `volatile`: it tells the compiler that each read and write matters and must not be removed or merged. Only the kernel can reach those addresses, because it doesn't map them into user programs.
+
+#### How Do You Know It's Done?
+
+- **Polling:** keep asking "ready yet?" It's simple, and fast if the wait is short. Otherwise it wastes the core.
+- **Interrupts:** the device taps the processor on the shoulder when it's done. They're ideal for slow or rare events, but each costs a trap. A network card receiving millions of packets per second would drown the machine.
+- **Both:** Linux's network code takes one interrupt, then switches to polling while packets keep coming.
+
+#### DMA: Let the Device Carry the Boxes
+
+Copying a megabyte through the processor, a few bytes at a time, would keep it busy for nothing. With **direct memory access (DMA)**, the driver tells the device "here's a buffer at this address, fill it and call me." The device writes to memory on its own, and one interrupt at the end reports completion. Meanwhile, other threads run.
+
+A device that can write anywhere in memory is also a security hazard. An **IOMMU** gives devices their own page tables, so that a faulty or malicious one can reach only the buffers it was given.
+
+#### One Read, Start to Finish
+
+What happens when a program calls `read()` on a file?
+
+1. The program traps into the kernel.
+2. The file system works out which blocks hold the data and looks in the **page cache**, the kernel's in-memory copy of recently used file data. If it's there, copy it and return. This is by far the most common case.
+3. On a miss, the driver queues a request, and the thread is marked *blocked*. The scheduler runs someone else.
+4. The device fetches the data and places it in memory by DMA, then raises an interrupt.
+5. The interrupt handler marks the thread *ready*.
+6. Some time later the scheduler picks it. The data is copied to the program's buffer, and `read` returns.
+
+Nearly everything in Part 3 happens in those six steps.
+
+#### Two Kinds of Storage
+
+| | Hard disk | Flash SSD |
+| :--- | :--- | :--- |
+| How | Spinning platters, moving head | Charge trapped in cells; no moving parts |
+| Random read | about 10 ms: seek, then wait for rotation | tens to around 100 µs |
+| Sequential | a couple hundred MB/s | several GB/s for NVMe drives |
+| Quirk | Neighbors are nearly free, jumps are awful | Can't overwrite in place; must erase large blocks first |
+
+A disk at 7,200 rpm turns 120 times a second, so on average you wait half a turn, about 4.2 ms, before the head even sees your data. No software can hurry it.
+
+Flash has the opposite problem. A page must be erased before it's rewritten, and erasing works only on big blocks. So the drive's **flash translation layer** writes new data somewhere else and keeps a map, and cleans up later. That's why SSDs like spare room, and why the **TRIM** command, which tells the drive which blocks are no longer used, helps. **NVMe** is the protocol that lets the system talk to them over PCI Express, with many deep queues instead of one.
+
+> **Try It Yourself (5 mins):** (a) A 7,200 rpm disk has a 9 ms average seek. How many random reads per second can it do? How long for 10,000? (b) The same for an SSD at 80 µs each, one at a time. What if it handles 32 at once? (c) Why did reading a big file for the second time take almost no time?
+
+### 28. File Systems: Names, Blocks and Surviving a Crash
+
+A drive offers a numbered list of blocks. People want `/home/priya/thesis.pdf`. A **file system** connects the two, and its hardest job is staying correct when the power goes out mid-sentence.
+
+#### Inodes: The File Without the Name
+
+In the Unix tradition, each file has an **inode**: a small record with its size, owner, permissions, times, and where its blocks are. The name isn't in there. Names live in **directories**, which are themselves files that contain a list of (name, inode number) pairs.
+
+```mermaid
+flowchart LR
+    R["Root directory (inode 2)"] -->|"home"| H["Directory (inode 11)"]
+    H -->|"notes.txt"| I["Inode 57: size, owner, times, block list"]
+    H -->|"same-notes.txt"| I
+    I --> D1["Data block 900"]
+    I --> D2["Data block 901"]
+```
+
+*Figure 12. Two names for one file. Neither is the "real" one. The data is freed when the last name is removed and no program has the file open.*
+
+A few everyday mysteries now make sense:
+
+- **Hard links** are extra names for the same inode. A **symbolic link** is a tiny file that contains a path, so it can dangle.
+- **Renaming is instant** within a file system, whatever the size, because only a directory entry changes.
+- **You deleted a huge log and got no space back?** Some program still has it open. On Linux or macOS, `lsof +L1` finds such files.
+- **"No space left on device" while `df` shows room?** You may be out of inodes. Check with `df -i`.
+
+To list blocks, simple designs use an array of pointers, plus pointers to blocks full of pointers for big files. Newer ones store **extents**: "blocks 9,000 to 9,999," in one entry.
+
+#### The Crash Problem
+
+Appending one block to a file needs three separate writes: mark the block as used in the bitmap, add it to the inode, and write the data. A crash can fall between any two. `code/sims/journal.py` tries every crash point:
+
+```text
+No journal, order inode -> bitmap -> data2
+  crash after 0 writes: fine, old version
+  crash after 1 writes: DANGER: block 2 in use but marked free
+  crash after 2 writes: BAD: file contains garbage
+  crash after 3 writes: fine, new version
+No journal, order data2 -> bitmap -> inode
+  crash after 0 writes: fine, old version
+  crash after 1 writes: fine, old version
+  crash after 2 writes: leak: block 2 lost
+  crash after 3 writes: fine, new version
+```
+
+A careful order avoids the dangerous states but still leaks. And drives reorder writes too, unless told not to.
+
+#### Journaling and Copy-on-Write
+
+**Journaling** solves it by writing down the plan first. Describe all the changes in a reserved area, then write one small **commit** record. Only then make the changes for real. After a crash, look at the journal: a committed plan is carried out again from the start, and an unfinished one is ignored.
+
+```text
+With a journal
+  crash after 0 writes, then recovery: fine, old version
+  crash after 1 writes, then recovery: fine, old version
+  crash after 2 writes, then recovery: fine, new version
+  crash after 3 writes, then recovery: fine, new version
+  ...
+```
+
+Every crash point now gives either the old state or the new one, never a mixture. The cost is writing things twice, so file systems such as ext4 normally journal only the *metadata* (inodes, bitmaps, directories) and take care to write the data first. NTFS, XFS and others also journal.
+
+**Copy-on-write** file systems, such as ZFS, Btrfs and Apple's APFS, never overwrite live data. They write new blocks elsewhere, then switch one pointer at the top. Snapshots come almost free: just keep the old pointer. ZFS and Btrfs also checksum the data, so they can notice silent corruption.
+
+#### Getting It to the Disk, Really
+
+`write()` returns as soon as the data is in the page cache. It may take many seconds to reach the drive. If it matters, call `fsync()`. To replace a file safely, never overwrite it:
+
+1. Write the new contents to a temporary file in the same directory.
+2. `fsync` it.
+3. `rename` it over the old one. The rename is atomic: everyone sees the old file or the new one, never half of each.
+4. `fsync` the directory, if you must be sure that the rename itself survives a crash.
+
+On macOS, `fsync` doesn't force the drive to empty its own cache. Use `fcntl(fd, F_FULLFSYNC)` when you need that.
+
+> **Try It Yourself (6 mins):** (a) Create a file, hard-link it with `ln a b`, and compare `ls -i a b`. Delete `a`. Is the data still there? (b) In the journal simulation, why does crashing after exactly one write give the old version, although the full plan is on disk? (c) Why must the temporary file be in the same file system as the target?
+
+### 29. Boot: From Power Button to Login
+
+When power arrives, RAM is empty and no kernel exists. How does a computer load the program that loads programs? In stages, each just clever enough to find the next. It's named after pulling yourself up by your bootstraps.
+
+1. **Reset.** The processor starts in its most privileged mode, at an address fixed by the hardware. The code there is in read-only memory or flash.
+2. **Firmware.** It wakes up the memory controller, checks the hardware and finds a boot device. On PCs, this is **UEFI**.
+3. **Boot loader.** It's a small program that can read a file system. It loads the kernel into memory, along with (on Linux) an **initramfs**: a tiny temporary file system with the drivers needed to reach the real one.
+4. **Kernel.** It builds page tables, sets its trap handlers, starts the timer and the other cores, finds devices, and mounts the root file system.
+5. **The first process.** The kernel starts exactly one user program, with process number 1: **systemd** on most Linux systems, **launchd** on macOS. Everything else descends from it.
+6. **Services and login.**
+
+You'll do a miniature version in Part 4: `run_bobbin.py` plays the firmware and the boot loader, and the first 30 lines of `bobbin.s` do step 4.
+
+#### A Chain of Trust
+
+If an attacker can replace the kernel, no protection inside it matters. So each stage checks a digital signature on the next before running it. The first link is in hardware and can't be changed.
+
+- **UEFI Secure Boot** on PCs checks the boot loader against keys stored in the firmware. A **TPM** chip can record measurements of each stage, and disk encryption can refuse to unlock if they differ.
+- **Macs with Apple silicon** begin in a Boot ROM inside the chip. It leads to a low-level boot loader, then to iBoot, and then to the kernel. A policy file signed by the Secure Enclave says how strict to be, and iBoot also checks the seal on the read-only system volume.
+- **Phones** work similarly, usually with fewer choices for the owner.
+
+#### When It Won't Boot
+
+Knowing the stages tells you where to look. The last thing you saw shows how far it got:
+
+| Symptom | Suspect |
+| :--- | :--- |
+| No lights, no display | Power, memory, firmware |
+| "No bootable device" | Boot order, drive, missing boot loader |
+| Boot menu appears, then a freeze or panic | Kernel, initramfs, or a driver |
+| Text scrolls, then an emergency shell | Root file system, a bad line in `/etc/fstab` |
+| Desktop never appears | Graphics driver or a service. Try a text console |
+
+*The "Pro Enough" New User's Guide to Linux* shows how to use a live USB drive to repair a system from outside.
+
+> **Try It Yourself (5 mins):** (a) On Linux, run `systemd-analyze` and `systemd-analyze blame`. Which stage takes longest? On a Mac, run `ps -p 1 -o pid,comm`. (b) Why does Linux need an initramfs if the kernel already contains file system code? (c) Why can't the first link of the chain of trust be stored on the ordinary drive?
