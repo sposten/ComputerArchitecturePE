@@ -12,7 +12,7 @@ The guide has five parts. **Part 1** goes from transistors to a working processo
 
 **Prerequisites:** you can read simple Python. A little C helps in Parts 2 and 3 (*The "Pro Enough" Guide to C*). Binary and hex are used everywhere; *The "Pro Enough" Guide to Discrete Math* teaches them in its Section 12.
 
-**What was tested:** every program in `code/` was run on an Apple M5 Max Mac with macOS 27, and output shown is real output. The short C fragments were compiled there too. Commands for Linux and Windows were not run for this edition.
+**What was tested:** every program in `code/` was run on an Apple M5 Max Mac with macOS 27, and output shown is real output. The short C fragments were compiled there too. Commands for Linux and Windows were not run for this edition, and neither were the macOS profiling, tracing and debugger commands, except `/usr/bin/time -l`.
 
 *Last updated: December 2026. The principles here are decades old and stable. Kernel versions, chip features and security mitigations are not, so check those against current documentation.*
 
@@ -918,7 +918,7 @@ And the compiler reorders too, sometimes far more boldly than the hardware. So t
 
 #### The Rule That Keeps You Sane
 
-Modern C, C++, Rust, Java and Go share one bargain. A **data race** is when two threads access the same location at the same time, at least one of them writes, and nothing synchronizes them. **If your program has no data races, it behaves as if it were sequentially consistent.** In C and C++, a data race is undefined behavior, and all bets are off.
+Modern C, C++, Rust, Java and Go share one bargain. A **data race** is when two threads access the same location at the same time, at least one of them writes, and nothing synchronizes them. **If your program has no data races, and any atomics it uses keep their default ordering, it behaves as if it were sequentially consistent.** (The "relaxed" test above has no data race, but it opted out of the default, so it lost the promise.) In C and C++, a data race is undefined behavior, and all bets are off.
 
 In practice:
 

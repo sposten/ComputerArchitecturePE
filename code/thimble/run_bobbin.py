@@ -22,6 +22,8 @@ def boot(names, time_slice=300):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit("usage: python run_bobbin.py TIME_SLICE PROGRAM...   (0 = no timer), e.g. 300 spinner primes rogue")
     machine = boot(sys.argv[2:], int(sys.argv[1]))
     print(machine.run())
     print(f"({machine.mtime} ticks)")
