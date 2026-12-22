@@ -511,7 +511,7 @@ A **hazard** is a situation where the next instruction can't safely proceed on s
 
 ![A pipeline diagram with instructions as rows and clock cycles as columns. A load is followed by an add that needs its value, so the add waits one cycle. An arrow shows the loaded value being forwarded from the end of the memory stage to the start of execute.](figures/pipeline.svg)
 
-*Figure 5. Four instructions in a five-stage pipeline. The `add` needs the value `lw` is still fetching, so it waits one cycle (hatched). Then the value is forwarded straight to the ALU without waiting for write back.*
+*Figure 5. Four instructions in a five-stage pipeline. The `add` needs the value `lw` is still fetching, so it waits one cycle (hatched), and so does everything behind it. Then the value is forwarded straight to the ALU without waiting for write back.*
 
 #### Forwarding: Don't Wait for the Paperwork
 
@@ -1215,7 +1215,7 @@ The kernel keeps a record for each thread, traditionally called the **process co
 4. Point the hardware at B's page table, if B is in another process.
 5. Load B's registers and return from the trap. The return goes to *B's* `pc`, not A's.
 
-Step 5 is the magic moment. The kernel enters as A and leaves as B, and neither one notices. You'll write this in Section 35, and it's about 70 lines, mostly loads and stores.
+Step 5 is the magic moment. The kernel enters as A and leaves as B, and neither one notices. You'll write this in Section 35, and it's about 90 lines, mostly loads and stores.
 
 The direct cost is a microsecond or so. The indirect cost can be larger, because B finds the caches and TLB full of A's things. The pipe test in Section 19 shows it: each round trip needs two switches and four system calls, @@TRIP@@.
 
@@ -1604,7 +1604,7 @@ When power arrives, RAM is empty and no kernel exists. How does a computer load 
 5. **The first process.** The kernel starts exactly one user program, with process number 1: **systemd** on most Linux systems, **launchd** on macOS. Everything else descends from it.
 6. **Services and login.**
 
-You'll do a miniature version in Part 4: `run_bobbin.py` plays the firmware and the boot loader, and the first 30 lines of `bobbin.s` do step 4.
+You'll do a miniature version in Part 4: `run_bobbin.py` plays the firmware and the boot loader, and the `boot` code at the top of `bobbin.s` does step 4.
 
 #### A Chain of Trust
 
@@ -1629,3 +1629,681 @@ Knowing the stages tells you where to look. The last thing you saw shows how far
 *The "Pro Enough" New User's Guide to Linux* shows how to use a live USB drive to repair a system from outside.
 
 > **Try It Yourself (5 mins):** (a) On Linux, run `systemd-analyze` and `systemd-analyze blame`. Which stage takes longest? On a Mac, run `ps -p 1 -o pid,comm`. (b) Why does Linux need an initramfs if the kernel already contains file system code? (c) Why can't the first link of the chain of trust be stored on the ordinary drive?
+
+## Part 4: Build Thimble and Bobbin
+
+### 30. The Plan: One Small Computer, One Smaller Kernel
+
+Reading about traps is one thing. Watching your own kernel take the processor away from a program that won't give it up is another. In this part you'll build two things:
+
+- **Thimble**, a computer. It has an RV32I processor, 1 MiB of memory, a serial port, a timer, two privilege levels and memory protection, in about 220 lines of Python.
+- **Bobbin**, a kernel for it: about 290 lines of RISC-V assembly. It runs several programs at once, protects them from each other, and answers four system calls. (A bobbin winds threads. Sorry.)
+
+Everything is in `code/thimble`. The best way to use this part is to read a section, close the file, and try writing that piece yourself. Then compare.
+
+#### The Memory Map
+
+Software finds hardware by address, so the first design document of any computer is its **memory map**. Thimble borrows addresses from QEMU's `virt` RISC-V board, a widely used virtual machine:
+
+| Address | What's there |
+| :--- | :--- |
+| `0x00100000` | Power switch: write `0x5555` to turn off |
+| `0x02004000` | `mtimecmp`: when to raise the timer interrupt |
+| `0x0200BFF8` | `mtime`: a counter that never stops |
+| `0x10000000` | Serial port (**UART**): store a byte to print it |
+| `0x80000000` | RAM, 1 MiB. Execution starts here |
+
+#### What We're Leaving Out
+
+An honest list, so that you know what's a simplification:
+
+- **No page tables.** Memory protection uses RISC-V's simpler **PMP** (physical memory protection), which is a set of address ranges with permissions. Small embedded chips work this way. Section 20 covered real paging.
+- **No supervisor mode.** Bobbin runs in machine mode, the most privileged level.
+- **One core, and time counted in instructions.** `mtime` goes up by one per instruction, which makes every run exactly repeatable. Real machines are never that polite.
+- **No disk, no keyboard.** Programs are placed in memory before the start.
+
+The rest follows the RISC-V specification: real encodings, real control registers, real trap causes. The port follows QEMU's layout but wasn't tested on QEMU.
+
+#### The Order of Work
+
+```bash
+python3 run.py programs/hello.s                     # Sections 31-32: assembler and CPU
+python3 timing.py                                   # Section 33: caches and pipelines
+python3 test_thimble.py                             # Section 34: traps, among others
+python3 run_bobbin.py 300 spinner primes rogue      # Section 35: the kernel
+```
+
+> **Try It Yourself (4 mins):** (a) RAM is 1 MiB starting at `0x80000000`. What's the last valid byte address? (b) Bobbin gives program $n$ the 64 KiB starting at `0x80010000 + n × 0x10000`. How many programs would fit in RAM? (The kernel's table has room for eight.) (c) Why is it useful for debugging that time is counted in instructions?
+
+### 31. An Assembler in Two Passes
+
+You could write programs as hex by hand, as in Section 6. You'd do it once.
+
+An assembler has one interesting problem. In `beqz t0, done`, the label `done` may appear *later* in the file, so its address isn't known yet. The classic answer is to read the program twice:
+
+1. **Pass one** works out how big everything is and records the address of each label.
+2. **Pass two** produces the bytes, looking labels up as needed.
+
+That only works if pass one knows the size of every instruction without knowing label values. All ours are 4 bytes, and each pseudo-instruction always expands to the same number of real ones. (x86 assemblers have it harder: a jump may be 2 or 5 bytes, depending on the distance, which depends on the sizes of other jumps.)
+
+#### Packing the Fields
+
+Each format gets a small function that shifts and ORs the fields from Figure 3:
+
+```python
+def enc_r(f7, rs2, rs1, f3, rd, op):
+    return f7 << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op
+
+def enc_i(imm, rs1, f3, rd, op):
+    check(imm, -2048, 2047, "immediate")
+    return (imm & 0xFFF) << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op
+
+def enc_b(off, rs2, rs1, f3):
+    check(off, -4096, 4094, "branch offset")
+    o = off & 0x1FFF
+    return ((o >> 12 & 1) << 31 | (o >> 5 & 63) << 25 | rs2 << 20 | rs1 << 15 | f3 << 12
+            | (o >> 1 & 15) << 8 | (o >> 11 & 1) << 7 | 0x63)
+```
+
+The `check` calls matter more than they look. Without them, `addi a0, a0, 5000` would silently lose its top bits and become some other number. An assembler that produces wrong code quietly is worse than no assembler.
+
+The instruction tables are plain dictionaries, so adding an instruction is usually one line:
+
+```python
+R_TYPE = {"add": (0, 0), "sub": (0, 0x20), "sll": (1, 0), "slt": (2, 0), "sltu": (3, 0),
+          "xor": (4, 0), "srl": (5, 0), "sra": (5, 0x20), "or": (6, 0), "and": (7, 0)}
+```
+
+#### The Listing
+
+Run it on `hello.s` and read the output next to the source. A part of it:
+
+```text
+80000010: 00054283  lbu t0, 0(a0)
+80000014: 00028863  beq t0, x0, done
+80000018: 00558023  sb t0, 0(a1)
+8000001c: 00150513  addi a0, a0, 1
+80000020: ff1ff06f  jal x0, loop
+```
+
+Branches hold *distances*, not addresses. The `beq` at `...14` jumps to `...24`, so it stores +16. The `jal` at `...20` goes back to `...10`, so it stores −16. That means the code works wherever it's loaded, as long as it moves as a unit.
+
+#### How Do You Know It's Right?
+
+Don't trust a tool because it runs. Compare it with somebody else's. The tests in this repository feed 3,000 random instructions, plus a handful of system ones, to both our assembler and LLVM's. The bytes were identical. The command is in the next section.
+
+> **Try It Yourself (8 mins):** (a) Verify by hand that the `beq` at `0x80000014` encodes an offset of +16. (b) What does the assembler say for `addi a0, a0, 5000`? (c) Add the pseudo-instruction `bgez`'s missing sibling `blez rs, label` (branch if less than or equal to zero) to `expand`. Which real instruction does it become?
+
+### 32. The Processor: Fetch, Decode, Execute, Repeat
+
+A processor is a loop. Here's Thimble's, nearly whole:
+
+```python
+    def step(self):
+        self.mtime += 1
+        self.csr[MIP] = MTI if self.mtime >= self.mtimecmp else 0
+        enabled = self.mode == USER or self.csr[MSTATUS] & MIE
+        if enabled and self.csr[MIP] & self.csr[MIE_CSR] & MTI:
+            self.enter_trap(1 << 31 | 7, 0)
+            return
+        try:
+            inst = self.read(self.pc, 4, need=4)
+            self.pc = self.execute(inst)
+            self.x[0] = 0
+        except Trap as t:
+            self.enter_trap(t.cause, t.tval)
+```
+
+Ignore the timer lines until Section 34. The heart is three steps: read the instruction at `pc`, execute it, and set the new `pc`. Setting `x[0]` back to zero after each step is the software version of a register that ignores writes.
+
+Look at how `Trap` works. When anything goes wrong deep inside `execute`, it raises a Python exception, and the instruction is abandoned before `pc` moves. So the saved address points at the *guilty instruction*. That's Section 11's precise exception, for free.
+
+#### Decoding
+
+The fields never move, so extract them all up front:
+
+```python
+        op, rd, f3 = inst & 0x7F, inst >> 7 & 31, inst >> 12 & 7
+        rs1, rs2, f7 = inst >> 15 & 31, inst >> 20 & 31, inst >> 25
+        a, b = x[rs1], x[rs2]
+        imm_i = sext(inst >> 20, 12)
+        next_pc = pc + 4 & M32
+```
+
+Two helpers do quiet but essential work. Python's integers never overflow, so `& M32` cuts results to 32 bits. And `sext` extends a sign:
+
+```python
+def sext(x, bits):                                  # sign-extend the low `bits` bits
+    x &= (1 << bits) - 1
+    return x - (1 << bits) if x >> (bits - 1) else x
+```
+
+Most emulator bugs come from one of those two: a missing mask or a missing sign. The ALU is where signs matter most. `slt` and `sltu` compare the same bits and can give opposite answers:
+
+```python
+        if f3 == 2: return int(signed(a) < signed(b))
+        if f3 == 3: return int(a < b)
+```
+
+With `a = 0xFFFFFFFF` and `b = 1`, the first sees −1 < 1, true. The second sees about four billion < 1, false.
+
+#### Branches
+
+One line covers all six:
+
+```python
+            less = signed(a) < signed(b) if f3 < 6 else a < b
+            taken = (a == b if f3 < 4 else less) != (f3 & 1)
+```
+
+The lowest bit of `funct3` means "opposite," which is how `bne` relates to `beq` and `bge` to `blt`. The designers planned it that way so that hardware needs one comparison and an XOR.
+
+#### Testing Against a Stranger
+
+Hand-written tests check what you thought of. To catch the rest, run random instructions on your machine and on an independent one, from the same starting state, and compare every register. The optional cross-check does this with the Unicorn emulator, and also runs a C program compiled for RV32I:
+
+```bash
+uv run --no-project --with unicorn --with ziglang python test_thimble.py --cross
+```
+
+```text
+ok   20000 random instructions match Unicorn
+ok   3006 instructions assemble to the same bytes as LLVM's assembler
+ok   C compiled for RV32I ran 23727 instructions and found 4 six-queens solutions
+```
+
+The last line deserves a moment. A real compiler's output, for a real instruction set, runs correctly on a processor that fits on a few printed pages. That's the power of a contract.
+
+(It downloads about 110 MB of tools into a temporary environment. The basic tests, `python3 test_thimble.py`, need nothing.)
+
+> **Try It Yourself (10 mins):** (a) Write a program that computes the sum of 1 to 100, and look at `m.x[10]` from Python. (b) Break something on purpose: remove the `sext` from the load line, then run `test_thimble.py`. Which test notices? (c) RISC-V's M extension adds `mul` with opcode `0x33`, funct3 0 and funct7 1. Add it to the assembler and the processor.
+
+### 33. A Cache You Can Watch
+
+Thimble's memory answers instantly, so there's nothing to speed up. But a cache's *behavior* depends only on addresses, so you can model that alone. `cache.py` stores tags and no data:
+
+```python
+    def access(self, addr, write=False):
+        """Look up one address; returns True on a hit."""
+        tag, index, _ = self.split(addr)
+        ways = self.sets[index]
+        for entry in ways:
+            if entry[0] == tag:
+                ways.remove(entry)
+                ways.append([tag, entry[1] or write])            # now the most recently used
+                self.hits += 1
+                return True
+        self.misses += 1
+        if len(ways) == self.ways:
+            self.writebacks += ways.pop(0)[1]                    # evict the oldest
+        ways.append([tag, write])
+        return False
+```
+
+Each set is a list ordered from oldest to newest. A hit moves the entry to the end. A miss in a full set drops the front one, and if it was dirty, that counts as a write-back. That's all of Section 13 in 15 lines.
+
+To connect it, the processor calls an optional `watch` function on every fetch, load, store and branch. `timing.py` passes each address to a cache and each branch to a predictor, then adds up cycles. The emulator doesn't know or care. That separation of *what happens* from *how long it takes* is how many serious architecture simulators are organized too.
+
+#### Predict, Then Run
+
+The matrix program from Section 14 has 64 × 64 words, so 16 KiB, against a 1 KiB cache with 16-byte lines. Before running anything, reason it out:
+
+- **By rows:** four words per line, visited one after another. One miss, then three hits: a 25% miss rate.
+- **By columns:** each step moves 256 bytes, and so 16 lines ahead. With 32 sets, that visits just two different sets, over and over. Two sets with two ways hold 4 lines, and a column needs 64. Everything is evicted long before it's used again: 100%.
+
+The simulator agreed exactly. When a prediction and a simulation agree, you understand something. When they don't, you're about to learn something.
+
+Now the interesting question: would a bigger cache fix the columns? Double it to 2 KiB and there are 64 sets, so a column visits four of them, with room for 8 lines. Still 100%. You'd need room for all 64 lines *in the sets the column actually visits*. More ways help as much as more size. Changing the loop order costs nothing at all.
+
+> **Try It Yourself (10 mins):** (a) How big would a two-way cache with 16-byte lines have to be for the column walk to reach 25%? Reason first, then test. (b) Keep 1 KiB and make it fully associative (`ways=64`). Does the column walk improve? (c) Give the matrix rows of 260 bytes instead of 256 by changing the steps and the space reserved. What happens to the column walk at 16 KiB, and why?
+
+### 34. Traps, a Timer and a Fence
+
+So far Thimble runs one program that can do anything. Three additions turn it into a machine an operating system can live on.
+
+#### Taking a Trap
+
+Section 18 listed the steps. Here they are as code:
+
+```python
+    def enter_trap(self, cause, tval):
+        c, status = self.csr, self.csr[MSTATUS]
+        c[MEPC], c[MCAUSE], c[MTVAL] = self.pc, cause, tval & M32
+        status &= ~(MPP | MPIE)
+        status |= self.mode << 11 | (MPIE if c[MSTATUS] & MIE else 0)
+        c[MSTATUS] = status & ~MIE                  # interrupts off inside the handler
+        self.mode, self.pc = MACHINE, c[MTVEC] & ~3
+```
+
+`mstatus` holds a tiny two-entry memory: the current interrupt-enable bit (`MIE`) and the previous one (`MPIE`), plus the previous privilege level (`MPP`). A trap pushes, and `mret` pops. Interrupts must be off on arrival, because a second trap before the first has saved `mepc` would overwrite it, and the way back would be lost.
+
+The causes you'll meet:
+
+| `mcause` | Meaning | `mtval` holds |
+| :--- | :--- | :--- |
+| 0 | Misaligned jump target | the address |
+| 1 | Instruction fetch not allowed | the address |
+| 2 | Illegal instruction | the instruction |
+| 3 | Breakpoint (`ebreak`) | the address |
+| 4 / 6 | Misaligned load / store | the address |
+| 5 / 7 | Load / store not allowed | the address |
+| 8 / 11 | `ecall` from user / machine mode | 0 |
+| `0x80000007` | Timer interrupt (top bit means "interrupt") | 0 |
+
+#### The Timer
+
+It's two numbers. `mtime` counts up. When it reaches `mtimecmp`, the interrupt is pending until software moves `mtimecmp` into the future. In user mode an enabled machine interrupt is *always* taken. The program can't mask it, because `mstatus` is out of its reach.
+
+#### The Fence
+
+Before each user-mode access, the processor checks the PMP:
+
+```python
+        low = 0
+        for i in range(4):
+            cfg = self.csr[0x3A0] >> (8 * i) & 0xFF
+            top = self.csr[0x3B0 + i] << 2
+            if cfg >> 3 & 3 == 1 and low <= addr < top:
+                if cfg & need:
+                    return
+                break
+            low = top
+        raise Trap(cause, addr)
+```
+
+Each entry covers the range from the previous entry's address up to its own, and has read, write and execute permissions. Bobbin uses two: entry 0 says "nothing below the program," and entry 1 says "read, write and execute from there to its top." Above that no entry matches, so access is refused.
+
+Since the UART and the power switch lie outside the fence, a user program can't print or power off by itself. It has to ask.
+
+#### Prove That It Holds
+
+`programs/snoop.s` tries to turn off interrupts by writing to `mstatus` from user mode:
+
+```text
+$ python3 run_bobbin.py 300 snoop
+
+[bobbin] killed: pid 0, cause 2, address 0x30029073
+[bobbin] nothing left to run, powering off
+
+(805 ticks)
+```
+
+Cause 2 is an illegal instruction, and here "address" is really the instruction itself: `0x30029073`. Decode it with Section 6's method and you'll find `csrrw x0, mstatus, t0`. Privileged instructions aren't hidden from user mode. They just don't work there.
+
+> **Try It Yourself (8 mins):** (a) Decode `0x30029073` by hand: opcode, rd, funct3, rs1 and the 12-bit CSR number. (b) A user program runs `lw t0, 1(sp)`. Which cause results? (c) Why would it be a disaster if the trap saved `pc` but the processor stayed in user mode for one more instruction?
+
+### 35. Bobbin: A Kernel in 290 Lines
+
+Now the software side. Bobbin has to boot, catch every trap, answer system calls, switch between programs, and clean up after crashes.
+
+#### Booting
+
+Bobbin starts with two numbers from the loader: how many programs there are, and how long a time slice lasts. It fills in one **process control block** per program (256 bytes, holding 32 saved words plus state and limits), points `mtvec` at its trap handler, enables the timer interrupt, and starts program 0.
+
+#### Saving Everything, With Nothing to Stand On
+
+When a trap arrives, all 31 registers belong to the interrupted program. The kernel can't touch any of them without destroying something. But it needs at least one to hold an address to save them *to*. That chicken-and-egg problem is what the `mscratch` register is for:
+
+```asm
+trap:
+    csrrw t6, mscratch, t6      # t6 = this process's PCB; its own t6 is parked in mscratch
+    sw   x1, 4(t6)
+    sw   x2, 8(t6)
+    ...
+    sw   x30, 120(t6)
+    csrr t0, mscratch
+    sw   t0, 124(t6)            # finally, the program's own t6
+    csrr t0, mepc
+    sw   t0, 0(t6)              # and where it was
+```
+
+One instruction swaps two registers. While a program runs, `mscratch` quietly holds the address of its PCB. This is the most delicate code in any kernel. Get one offset wrong and programs fail in bizarre ways, much later.
+
+#### Sorting the Mail
+
+```asm
+    csrr s1, mcause
+    bltz s1, schedule           # top bit set: the timer went off
+    li   t0, 8
+    bne  s1, t0, kill           # not a system call either: the program did something bad
+```
+
+Three destinations: the timer, a system call, or a crime. The number in `a7` selects among the system calls: 1 is `write`, 2 `exit`, 3 `yield` and 4 `getpid`. `yield` needs no code of its own. It jumps to the scheduler.
+
+There's one classic trap for kernel writers. For an `ecall`, the saved `pc` points *at* the `ecall`. Return there and it runs again, forever. So the kernel adds 4 first. After an interrupt it must not, because that instruction hasn't run yet.
+
+#### Choosing and Leaving
+
+The scheduler is round robin: walk the table from the current PCB, wrap at the end, and take the first that's ready. Then `run` moves the memory fence around the chosen program, sets the alarm one slice ahead, loads all 31 registers from its PCB, and executes `mret`. The kernel arrived from one program and leaves into another.
+
+#### Three Programs Walk onto a Chip
+
+- `spinner` prints a dot, burns time in a loop, and never yields. Selfish, but legal.
+- `primes` works out primes by repeated subtraction and prints them.
+- `rogue` first asks the kernel to print the kernel's own memory, then tries to overwrite it.
+
+With the timer off (slice 0), Bobbin is **cooperative**: a program runs until it exits or yields.
+
+```text
+$ python3 run_bobbin.py 0 spinner primes rogue
+......
+[bobbin] exited: pid 0
+02 03 05 07 11 13 17 19 23 29 31 37 41 43 47 53 59 
+[bobbin] exited: pid 1
+(denied) 
+[bobbin] killed: pid 2, cause 7, address 0x80000000
+[bobbin] nothing left to run, powering off
+
+(17051 ticks)
+```
+
+Everyone waits for the spinner. If it looped forever, nothing else would ever run. Now with an alarm every 300 instructions:
+
+```text
+$ python3 run_bobbin.py 300 spinner primes rogue
+.02 03 (denied) 
+[bobbin] killed: pid 2, cause 7, address 0x80000000
+05 07 .11 13 17 19 .23 .29 31 ..37 41 
+[bobbin] exited: pid 0
+43 47 53 59 
+[bobbin] exited: pid 1
+[bobbin] nothing left to run, powering off
+
+(23804 ticks)
+```
+
+The dots and primes interleave, although neither program contains a single line about sharing. The rogue's `write` was refused, its direct store trapped (cause 7: store not allowed), and it was removed. The others never noticed, and every prime is correct.
+
+![A timeline of the first 6,000 ticks. The spinner, primes and rogue programs take turns, with a stretch of kernel time between each. The rogue program appears briefly near tick 1,000 and is then killed.](figures/bobbin.svg)
+
+*Figure 13. The start of that run, recorded from the simulator. Between any two user programs there's always some kernel time.*
+
+#### The Price of Sharing
+
+The preemptive run took 23,804 ticks against 17,051. Each timer switch costs Bobbin about 110 instructions, and at a slice of 300 that's a heavy tax. Measured over several slices:
+
+| Slice (ticks) | Total ticks | Share spent in the kernel |
+| ---: | ---: | ---: |
+| 150 | 32,374 | 60% |
+| 300 | 23,804 | 46% |
+| 1,000 | 18,819 | 32% |
+| 3,000 | 17,542 | 27% |
+| none | 17,051 | 25% |
+
+(The 25% floor is system calls and messages.) At a slice of 40 the system never finishes at all: the alarm goes off while the kernel is still restoring registers, so the program is interrupted before it executes one instruction. That's Section 23's trade-off, in your own kernel.
+
+> [!TIP]
+> **Debugging a kernel:** print from Python, not from the kernel. Add `print(hex(m.pc), m.mode, hex(m.csr[0x342]))` when `m.mode` changes and you have a complete trace of every trap. Being able to stop the universe is the great luxury of an emulator.
+
+> **Try It Yourself (15 mins):** (a) Run `primes primes`. The output is `02 03 02 03 05 05 ...`. Each program keeps text in its own memory at the same offset, so why don't they mix? (b) Add system call 5, `sleep(ticks)`. What new information does the PCB need, and what must the scheduler do when everyone is asleep? (c) The kernel forgets to restore `x18`. Which of the three programs would misbehave? (d) `sys_write` runs with interrupts off. What could a program do to hog the machine that way?
+
+### 36. The Real Machine: Lines, Strides and Faults
+
+Thimble shows the logic. Now see the same effects in silicon. The programs are in `code/c`. Build and run them all:
+
+```bash
+cd code/c && make && make run
+```
+
+Before you read any numbers, some rules for honest measurement:
+
+- **Repeat and take the best.** Interference from other programs can only slow you down, so the minimum is the cleanest figure. `bestof.py` automates it.
+- **Turn on optimization,** then make sure the compiler didn't delete your experiment.
+- **Name the machine.** These are from an M5 Max running macOS 27. @@LOADNOTE@@
+- **Yours will differ.** Look for the same *shapes*, at different places.
+
+#### The Memory Mountain
+
+`latency.c` builds a chain of pointers in random order through a block of memory, then follows it. Each load needs the previous one's answer, so neither prediction nor parallelism can help.
+
+![A line chart of nanoseconds per load against data size, both on logarithmic scales. Loads take under one nanosecond up to 128 kilobytes, a few nanoseconds up to a few megabytes, and around a hundred nanoseconds beyond the 16 megabyte L2 size.](figures/mountain.svg)
+
+*Figure 14. Load latency on an M5 Max. Dashed lines mark the cache sizes the system reports for the faster cores.*
+
+@@MOUNTAIN@@
+
+#### Strides
+
+`stride.c` walks through 256 MiB, touching one integer every so many bytes:
+
+```text
+@@STRIDE@@
+```
+
+@@STRIDENOTE@@
+
+#### Rows and Columns
+
+```text
+@@MATRIX@@
+```
+
+@@MATRIXNOTE@@
+
+#### False Sharing and Page Faults, Again
+
+You saw these numbers in Sections 15 and 21. Run them yourself now, and ask of each: what's the machine being made to wait for?
+
+- **False sharing:** a cache line traveling between two cores.
+- **Page faults:** the kernel, finding and clearing a page. @@FAULTNOTE@@
+
+#### What the Exercise Teaches
+
+Not one of these programs did different *arithmetic* in its fast and slow versions. Every difference came from where the data was and in what order it was touched. The usual advice to improve the algorithm first is right. But after that, the biggest win is usually in the data layout, not in clever instructions.
+
+> **Try It Yourself (15 mins):** (a) Run `latency` on your machine and mark the steps. Do they match the cache sizes your system reports? (b) In `latency.c`, change the shuffle so that the chain goes through memory in order. What happens to the big sizes, and why? (c) In `matrix.c`, change `N` from 8192 to 8200. Compare the column time *per element* before and after. What does Section 13 predict?
+
+## Part 5: Out in the World
+
+### 37. Linux, macOS and Windows: Three Answers to the Same Questions
+
+All three do what Bobbin does, times ten thousand: privilege levels, preemption, virtual memory, system calls, files. They differ in history and taste.
+
+| | Linux | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| Kernel | Linux: monolithic, with loadable modules | **XNU**: Mach plus a large BSD layer, called hybrid | **NT**: layered, often called hybrid |
+| Source | Open (GPLv2) | Kernel source published by Apple; most of the system is closed | Closed |
+| Ancestry | A new kernel in the Unix style, 1991 | Mach and BSD, by way of NeXTSTEP | New design, first shipped in 1993 |
+| Runs on | Nearly everything | Apple silicon only, since macOS 27 | x86-64 and Arm64 PCs |
+| New process | `fork`/`clone`, `exec` | `fork`, `exec`, `posix_spawn` | `CreateProcess` |
+| Programs are | ELF files | Mach-O files | PE files |
+| Stable interface | The system calls themselves | The system libraries | The Win32 and related DLLs |
+| Main file systems | ext4, XFS, Btrfs | APFS | NTFS, ReFS |
+| Drivers | Mostly in the kernel, shipped with it | Moving out of the kernel (DriverKit) | Kernel and user-mode frameworks |
+| First process | systemd, usually | launchd | System, then the Session Manager |
+
+#### A Little Character
+
+**Linux** is the one you'll meet on servers, in the cloud, in containers, on Android and in embedded devices. A new version comes out roughly every nine or ten weeks. In December 2026 the newest is 7.4, and some earlier versions get years of support as **longterm** releases. It's also the easiest to study: you can read any line of it, and `/proc` and `/sys` expose its insides as files. Rust has been an official part of the kernel, alongside C, since support stopped being labeled experimental in version 7.0.
+
+**macOS** shares its kernel with iOS. Mach contributes tasks, threads, virtual memory and message passing. BSD contributes processes, files, networking and the familiar Unix interface. In practice the two live together in one kernel address space, so it isn't a true microkernel. Recent versions focus on limiting what even the kernel can do: a separate, more privileged monitor guards the page tables on newer Macs.
+
+**Windows NT** was designed with a clear internal structure: an *executive* of services for processes, memory, I/O and security, above a small kernel, above a hardware abstraction layer. Nearly everything is an **object** with a handle and an access control list, and I/O was asynchronous from the start. The current annual release is Windows 11 version 26H2. With **WSL 2**, Windows runs a real Linux kernel in a light virtual machine.
+
+#### What Carries Over
+
+Ideas move easily. All three have a page cache, copy-on-write, memory-mapped files, thread pools, an efficient "tell me when any of these is ready" call (`epoll` and `io_uring`, `kqueue`, I/O completion ports), and sandboxing. Learn one deeply and the others become a matter of vocabulary.
+
+Which one is best? For servers and learning, Linux, without much argument. For your desk, use whichever runs your tools and annoys you least.
+
+> **Try It Yourself (6 mins):** Find your own kernel. Run `uname -a` on Linux or macOS, or `ver` in a Windows command prompt. Then find the equivalent of "list my processes with their memory use" on your system, and identify the resident set column. Does the sum over all processes exceed your RAM? If so, how can that be?
+
+### 38. Walls Within Walls: Security, Containers and VMs
+
+The kernel's border protects programs from each other. But by default, on a classic Unix system, *every program you run can do everything you can*. A game can read your tax files. Modern systems add more walls.
+
+#### Users, Then Finer Pieces
+
+- **Users and permissions** answer "whose file is this?" Permission bits and access control lists are the original wall.
+- **Splitting root.** Linux **capabilities** break the all-powerful user into a few dozen powers. A web server that only needs a low port number can have just that.
+- **Mandatory policies.** SELinux and AppArmor on Linux, and System Integrity Protection on macOS, enforce rules that even an administrator's process can't casually override.
+- **Sandboxes.** An app declares what it needs and gets nothing else. Phone apps, browser tabs and Mac App Store apps all work this way. Linux programs can use **seccomp** to give up system calls they'll never need. That shrinks the target, since every system call is a door into the kernel.
+
+The common principle is **least privilege**: give each piece only what its job requires.
+
+#### Making Memory Bugs Harder to Exploit
+
+If an attacker finds an overflow, several defenses stand in the way. **No-execute** pages prevent running injected data as code. **ASLR** (address space layout randomization) moves things around on each run, so addresses can't be guessed. **Stack canaries** detect overwritten return addresses. Newer processors help directly: Arm's pointer authentication signs return addresses, and memory tagging can catch many stray accesses. These raise the cost of an attack. Memory-safe languages remove much of the cause.
+
+#### Containers and Virtual Machines
+
+People mix these up. The question to ask is: **how many kernels are there?**
+
+| | Container | Virtual machine |
+| :--- | :--- | :--- |
+| Kernels | One, shared with the host | One per machine |
+| The wall is | The kernel's own bookkeeping | Processor privilege levels and a hypervisor |
+| Starts in | Well under a second, usually | Seconds; less for stripped-down ones |
+| Overhead | Very small | Small, plus memory for each guest's own system |
+| A kernel bug in the host | Can break all of them | Much harder to reach |
+
+A Linux **container** is an ordinary process with a restricted view. **Namespaces** change what it can see (its own process list, network, files), and **cgroups** limit what it can use (CPU, memory). Bobbin's `getpid` could lie to a program in two lines. That's a namespace.
+
+A **virtual machine** runs a whole kernel in a level that *believes* it's in charge. Hardware support adds a privilege level underneath for the **hypervisor**, and a second set of page tables that translate the guest's "physical" addresses into real ones.
+
+*The "Pro Enough" Guide to VMs, Docker & Kubernetes* covers both properly, starting with its Section 4 on hardware virtualization and Section 13 on what a container really is. If you run code you don't trust, use a VM, or a container inside one.
+
+> [!WARNING]
+> Explore security features only on systems you own or have written permission to test. Curiosity isn't a legal defense.
+
+> **Try It Yourself (5 mins):** (a) For each, say which wall you'd use: a plugin from an unknown author, two services from your own team, a database process that never needs the network. (b) Why does running `uname -r` in a container print the *host's* kernel version? (c) Run any small program twice that prints the address of a local variable. Do the addresses change? Which defense is that?
+
+### 39. Ask the Machine: Counters and Profilers
+
+Guessing at performance is a national sport among programmers, and most of us lose. The hardware will tell you if you ask.
+
+#### Start with Four Numbers
+
+Run `time ./program` and compare:
+
+- **real:** elapsed time.
+- **user:** processor time in your code.
+- **sys:** processor time in the kernel for you.
+
+| Pattern | Reading |
+| :--- | :--- |
+| user ≈ real | Busy computing on one core. Profile the code |
+| user + sys much less than real | *Waiting*: disk, network, locks, sleep. A CPU profiler won't help |
+| user much more than real | Several cores at work |
+| sys is large | Too many system calls or page faults |
+
+The fourth number is **peak memory**. Use `/usr/bin/time -v` on Linux or `/usr/bin/time -l` on macOS. The macOS version also prints instructions retired and cycles elapsed on Apple silicon. Divide them and you have IPC with no extra tools.
+
+#### Sampling: Where Does the Time Go?
+
+A **sampling profiler** interrupts the program about a thousand times a second and notes where it was. Functions that show up often are where the time goes. On Linux:
+
+```bash
+perf record -g ./program      # collect samples with call stacks
+perf report                   # browse the result
+```
+
+On macOS, use Instruments (part of Xcode) with the Time Profiler template, or `sample <pid>` for a quick look. On Windows, use Windows Performance Recorder and Analyzer, or Visual Studio's profiler. A **flame graph** turns the samples into a picture: width is time, height is call depth. Look for wide plateaus.
+
+#### Counters: Why Is It Slow?
+
+Processors contain **performance counters** that count events: cycles, instructions, cache misses, branch misses. On Linux:
+
+```bash
+perf stat -e cycles,instructions,cache-misses,branches,branch-misses ./program
+```
+
+| What you see | What it suggests | What to try |
+| :--- | :--- | :--- |
+| IPC of 2 or more | The core is happily busy | Do less work: a better algorithm, vector instructions |
+| IPC well under 1, many cache misses | Waiting for memory | Order of access, smaller data, blocking |
+| Branch misses above a few percent | Unpredictable decisions | Sort, or restructure; let the compiler use selects |
+| Many page faults | Touching new memory constantly | Reuse buffers |
+| Many context switches | Waiting or fighting over locks | Fewer or shorter critical sections |
+
+Counters are limited in virtual machines and containers, so `perf` may say "not supported" in the cloud. That's a policy, not a fault.
+
+#### The Loop That Works
+
+1. Decide on a number that matters, and measure it.
+2. Profile. Find the biggest piece.
+3. Make *one* change, for a stated reason.
+4. Measure again. Keep it or undo it.
+5. Stop when it's fast enough.
+
+> [!CAUTION]
+> **Benchmarks lie by default.** Laptops change clock speed with heat and battery, the first run fills caches, and other programs interfere. Run several times, report the spread as well as the best, and be suspicious of any improvement smaller than the noise.
+
+> **Try It Yourself (8 mins):** (a) Run `/usr/bin/time -l` (macOS) or `perf stat` (Linux) on `bin/matrix` and `bin/branches`. Which has the lower IPC? (b) A program shows real 10.0 s, user 0.8 s, sys 0.3 s. Is a faster processor likely to help? What would you check? (c) Two versions take 1.00, 1.04, 0.99 s and 0.97, 1.03, 1.00 s. Is the second one faster?
+
+### 40. It Crashed, Hung or Crawled, Now What?
+
+Something's wrong. Don't change anything yet. First work out *which kind* of wrong, because each has its own first question.
+
+```mermaid
+flowchart TD
+    S["Something is wrong"] --> Q1{"Is the process gone?"}
+    Q1 -->|"yes"| C["CRASHED: read the signal, get a stack trace"]
+    Q1 -->|"no"| Q2{"Is it using CPU?"}
+    Q2 -->|"none"| H["HUNG: what is it waiting for?"]
+    Q2 -->|"yes"| Q3{"Is it making progress?"}
+    Q3 -->|"no"| L["LOOPING: sample it twice"]
+    Q3 -->|"yes, slowly"| W["CRAWLING: CPU, memory, disk or lock?"]
+```
+
+*Figure 15. Four different problems that all get reported as "it's broken."*
+
+#### It Crashed
+
+The message is a statement from the hardware or kernel. Translate it:
+
+| Message | Cause | Look for |
+| :--- | :--- | :--- |
+| Segmentation fault (`SIGSEGV`) | Page not mapped, or not allowed | Null pointer (address near 0), use after free, runaway recursion |
+| Bus error (`SIGBUS`) | Address valid but can't be served | Mapped file that got shorter, misalignment; on macOS also some protection faults |
+| Illegal instruction (`SIGILL`) | Not an instruction this chip knows | Built for a newer processor, or a deliberate compiler trap |
+| Trace trap (`SIGTRAP`) | Breakpoint or built-in check | A failed runtime check, common in Swift |
+| Aborted (`SIGABRT`) | The program stopped itself | An `assert`, or the allocator found corruption. Read the line above |
+| Floating point exception (`SIGFPE`) | Usually *integer* division by zero | Any `/` or `%` |
+| Killed (`SIGKILL`) | Somebody else killed it | The OOM killer: check `dmesg` on Linux |
+
+Then get a stack trace. Run it in `lldb` or `gdb`, type `run`, and after the crash `bt`. If it isn't obvious, rebuild with `-g -fsanitize=address,undefined` and run again. That often names the exact line and the earlier mistake.
+
+An exit status over 128 in a shell means "killed by signal," with the number added: 139 is $128 + 11$, a segmentation fault, and 137 is $128 + 9$, killed.
+
+#### It Hangs
+
+A process with 0% CPU is blocked. Ask what for:
+
+- **A lock.** Attach a debugger (`gdb -p <pid>` or `lldb -p <pid>`) and print every thread's stack: `thread apply all bt` in gdb, `bt all` in lldb. Two threads both waiting inside a lock call is a deadlock until proven otherwise. Fix the order (Section 25).
+- **Input or network.** On Linux, `strace -p <pid>` shows the call it's stuck in. Stuck in `read` on descriptor 0? It's waiting for *you*. Always set timeouts on network calls.
+- **A lost wakeup.** One thread sleeps on a condition variable that nobody will signal. Check that the wait is in a `while` loop and that the shared state changes under the lock.
+- **Can't be killed, even with `kill -9`?** In state `D` on Linux, it's waiting inside the kernel, usually for a disk or network mount. Fix the device.
+
+100% CPU with no progress is an endless loop or a livelock. Sample the stack a few times. What's always there is the culprit.
+
+#### It Crawls
+
+Look at the whole machine before your code. Something else may be hogging it.
+
+1. **Memory first.** Is it swapping? Look at `free -h` and `vmstat 1` on Linux, or memory pressure in Activity Monitor. A thrashing machine makes everything slow, and no code change helps.
+2. **CPU or waiting?** Use `time`, as in Section 39.
+3. **Waiting on disk?** `iostat -x 1` on Linux, Activity Monitor's Disk tab, or Resource Monitor on Windows. Many small reads? Batch them.
+4. **Computing?** Profile, and look at the widest piece.
+5. **Slower with more threads?** Suspect lock contention, then false sharing.
+6. **Slow only at certain sizes?** A cache boundary, or a power-of-two conflict (Section 13).
+7. **Was it fast last week?** Look for what changed: data size, a library, an update. `git bisect` finds the commit.
+
+#### It's Wrong Only Sometimes
+
+That's usually timing or uninitialized memory. Run ThreadSanitizer, then AddressSanitizer. Run it a thousand times in a loop, on a loaded machine. If it fails on Arm but not on x86, suspect memory ordering (Section 16). If adding a `print` makes it go away, it's a race, and it isn't fixed.
+
+#### Habits That Save Hours
+
+- **Reproduce it first,** with the smallest input that fails.
+- **Change one thing at a time,** and write down what you tried.
+- **Suspect your code before the compiler, the compiler before the kernel, and the kernel before the processor.** The order of likelihood is steep.
+- **Read the actual message.** All of it.
+
+#### You're Pro Enough Now
+
+You started with a switch, built an adder and a register from it, and ended with a kernel that takes the processor away from programs that won't share. Along the way you worked a cache by hand, scheduled three jobs, walked a page table, and measured the real thing. None of the layers is magic. Each makes a promise and works hard to keep it.
+
+Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just above, *Modern GPU Design* a very different kind of processor, *Reverse Engineering* the art of reading what's already compiled, and *Embedded Electronics* the place where you *are* the operating system. If Bobbin was fun, look at MIT's xv6, a complete small Unix for RISC-V. You'll recognize more of it than you expect.
+
+> **Try It Yourself (6 mins):** Diagnose each in one sentence and name your first command. (a) A program exits with status 137 on a small cloud server. (b) A web service stops answering; it uses 0% CPU and has 200 threads. (c) A program runs 20 times slower than yesterday, and the disk light is always on. (d) A test fails about once in 500 runs, never under the debugger.

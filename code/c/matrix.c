@@ -18,6 +18,6 @@ int main(void) {
         for (int c = 0; c < N; c++) for (int r = 0; r < N; r++) s2 += m[r][c];
         t = now_ns() - t; if (t < cols) cols = t;
     }
-    printf("rows    %7.1f ms\ncolumns %7.1f ms  (%.0fx slower, same answer: %s)\n",
-           rows / 1e6, cols / 1e6, cols / rows, s1 == s2 ? "yes" : "NO");
+    printf("rows    %7.1f ms\ncolumns %7.1f ms  (same answer: %s)\n",
+           rows / 1e6, cols / 1e6, s1 == s2 ? "yes" : "NO");
 }
