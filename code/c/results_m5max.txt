@@ -1,0 +1,65 @@
+== latency (best of 12)
+       KiB    ns/load
+        16       0.70
+        32       0.70
+        64       0.70
+       128       0.70
+       256       2.76
+       512       2.72
+      1024       4.45
+      2048       7.55
+      4096       8.14
+      8192      10.73
+     16384      32.70
+     32768      87.66
+     65536     107.38
+    131072     110.90
+    262144     113.26
+== stride (best of 12)
+  stride   ns/touch
+       4       0.25
+       8       0.25
+      16       0.26
+      32       0.44
+      64       0.82
+     128       1.87
+     256       3.87
+     512       4.50
+    1024       3.65
+    2048       4.15
+    4096       4.10
+== matrix (best of 12)
+rows        3.4 ms
+columns   225.2 ms  (same answer: yes)
+== false_sharing (best of 12)
+   bytes apart         ms
+             8         99
+            16         99
+            32         98
+            64         33
+           128         25
+           256         26
+== page_faults (best of 12)
+page size 16384 bytes, mapping 256 MiB
+mmap            0.001 ms       0 faults
+touch, pass 1  10.686 ms   16384 faults   652.2 ns per page
+touch, pass 2   1.073 ms       0 faults    65.5 ns per page
+== switch_cost (best of 12)
+function call             0.5 ns
+system call              86.7 ns
+pipe round trip        4486.6 ns  (two processes, four system calls)
+== branches (best of 12)
+shuffled   2.38 ns per element  (sum 6296950)
+sorted     0.23 ns per element  (sum 6296950)
+== race (one run)
+expected    4000000
+plain       1011700     2.2 ms
+mutex       4000000    72.0 ms
+atomic      4000000    32.0 ms
+== ordering (one run)
+store buffering, relaxed:      41 surprises in 1000000
+store buffering, seq_cst:       0 surprises in 1000000
+message passing, relaxed:       0 surprises in 1000000
+message passing, acq/rel:       0 surprises in 1000000
+== queue (one run)
+consumed 10000100000, expected 10000100000

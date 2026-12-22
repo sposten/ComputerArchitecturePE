@@ -2,7 +2,7 @@
 
 **By Sam Posten, ProEnough LLC** · [proenough.com](https://proenough.com) · Edition 1.0 (December 2026) · Free under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 
-Welcome! You press a key and a letter appears. Between those two moments, a few billion switches flipped in the right order, an operating system was interrupted and politely resumed, and several programs that each believe they own the machine took turns without noticing. Most people who write software never look at any of that. Then one day a loop runs seventy times slower than its twin, or a program prints a different answer on Tuesdays, and there's nothing underneath to stand on.
+Welcome! You press a key and a letter appears. Between those two moments, a few billion switches flipped in the right order, an operating system was interrupted and politely resumed, and several programs that each believe they own the machine took turns without noticing. Most people who write software never look at any of that. Then one day a loop runs sixty times slower than its twin, or a program prints a different answer on Tuesdays, and there's nothing underneath to stand on.
 
 This guide builds the floor. It goes from a single switch, to a processor, to the tricks that make processors fast, to the operating system that shares one processor among hundreds of programs. The two halves are usually taught as separate courses. They make far more sense together, because the hardware has features that exist only for the operating system, and the operating system is shaped by what the hardware makes cheap.
 
@@ -586,10 +586,11 @@ Real predictors go much further, combining several tables with different history
 `code/c/branches.c` adds up the values of at least 128 in an array of random bytes. Then it sorts the array and does it again. The same values, the same number of additions, and the same instructions:
 
 ```text
-@@BRANCHES@@
+shuffled   2.38 ns per element  (sum 6296950)
+sorted     0.23 ns per element  (sum 6296950)
 ```
 
-Shuffled, each branch is a coin flip and the predictor is wrong half the time. Sorted, it's a long run of "no" and then a long run of "yes."
+About ten times slower. Shuffled, each branch is a coin flip and the predictor is wrong half the time. Sorted, it's a long run of "no" and then a long run of "yes."
 
 > [!TIP]
 > **Before you sort your data to please the predictor:** compilers often remove such branches on their own, using a conditional-select instruction or vector code. The test needed an empty `asm` statement to stop Clang from doing that. Unpredictable branches in a hot loop are worth fixing, but look at the machine code or a profiler first.
@@ -846,10 +847,18 @@ Coherence works on lines, not variables. If two threads write two *different* va
 `code/c/false_sharing.c` runs two threads, each adding to its own counter 100 million times. The only thing that changes is the distance between the counters:
 
 ```text
-@@FALSE@@
+   bytes apart         ms
+             8         99
+            16         99
+            32         98
+            64         33
+           128         25
+           256         26
 ```
 
-Below 128 bytes, the counters share one of this machine's 128-byte lines. The usual fix is to push them apart:
+Same code, same work, four times slower when the counters are neighbors. macOS reports 128-byte lines on this machine, and the times do keep improving until 128. But most of the gain comes at 64, which suggests that part of the coherence hardware works in 64-byte pieces. Measurements often say more than the spec sheet.
+
+The usual fix is to push them apart:
 
 ```c
 struct counter {
@@ -883,10 +892,15 @@ A store may have to wait for its cache line to arrive. The core won't sit around
 Here's that test run a million times on an M5 Max, along with a second one, where a thread writes `data` and then `flag`, and another reads `flag` and then `data`:
 
 ```text
-@@ORDERING@@
+store buffering, relaxed:      41 surprises in 1000000
+store buffering, seq_cst:       0 surprises in 1000000
+message passing, relaxed:       0 surprises in 1000000
+message passing, acq/rel:       0 surprises in 1000000
 ```
 
-The first line shows it really does happen. The rare "message passing" surprise is nastier: the reader saw the flag go up, and then read *old* data. The second line of each pair uses stronger operations, and the surprises are gone. (Not seeing a surprise isn't proof that it can't occur. The language standard is what guarantees it.)
+The first line shows that it really does happen, about forty times in a million. The second uses stronger operations, and the surprises are gone.
+
+The third line is the instructive one. It shows zero, but several other runs of the same program showed exactly *one* surprise in a million: the reader saw the flag go up, and then read *old* data. Imagine debugging that. **Not seeing a reordering is never proof that it can't happen.** Only the language standard can promise that, and it does for the versions on lines two and four.
 
 #### Models: Who Promises What
 
@@ -1049,7 +1063,9 @@ It never computes `a0 + a1`, so nothing can overflow.
 `code/c/switch_cost.c` times a plain function call, a trivial system call, and a byte bounced between two processes:
 
 ```text
-@@SWITCH@@
+function call             0.5 ns
+system call              86.7 ns
+pipe round trip        4486.6 ns  (two processes, four system calls)
 ```
 
 A system call costs a hundred times more than a function call, or worse. The crossing itself is only part of it: saving state, security mitigations and cooled-off caches all contribute. This explains a lot of everyday design:
@@ -1145,7 +1161,10 @@ The first four are invisible to your program, except in time. A fault that needs
 `code/c/page_faults.c` asks for 256 MiB, then writes one byte per page, twice:
 
 ```text
-@@PAGEFAULTS@@
+page size 16384 bytes, mapping 256 MiB
+mmap            0.001 ms       0 faults
+touch, pass 1  10.686 ms   16384 faults   652.2 ns per page
+touch, pass 2   1.073 ms       0 faults    65.5 ns per page
 ```
 
 Asking was nearly free, because nothing was handed out. The first pass faulted exactly once per page. The second didn't fault at all. This is why a program's "virtual size" can be huge while its **resident set** (what's actually in RAM) is small. Watch the second number.
@@ -1217,7 +1236,7 @@ The kernel keeps a record for each thread, traditionally called the **process co
 
 Step 5 is the magic moment. The kernel enters as A and leaves as B, and neither one notices. You'll write this in Section 35, and it's about 90 lines, mostly loads and stores.
 
-The direct cost is a microsecond or so. The indirect cost can be larger, because B finds the caches and TLB full of A's things. The pipe test in Section 19 shows it: each round trip needs two switches and four system calls, @@TRIP@@.
+The direct cost is a microsecond or so. The indirect cost can be larger, because B finds the caches and TLB full of A's things. The pipe test in Section 19 shows it: each round trip needs two switches and four system calls, about 4.5 µs in total.
 
 #### Making Processes
 
@@ -1302,10 +1321,13 @@ Two threads both run `count++`. It looks like one step. It's three:
 If the threads read the same old value, both add 1 and both write the same result. One update vanishes. This is a **race condition**: the outcome depends on timing. `code/c/race.c` has four threads each add 1 a million times:
 
 ```text
-@@RACE@@
+expected    4000000
+plain       1011700     2.2 ms
+mutex       4000000    72.0 ms
+atomic      4000000    32.0 ms
 ```
 
-Most of the plain updates were lost. Run it again and you'll get a different wrong answer. That's what makes races so nasty: they hide in testing, pass on your laptop, and appear in production under load.
+Three quarters of the plain updates were lost. Run it again and you'll get a different wrong answer. That's what makes races so nasty: they hide in testing, pass on your laptop, and appear in production under load.
 
 #### Mutual Exclusion
 
@@ -2049,7 +2071,7 @@ Before you read any numbers, some rules for honest measurement:
 
 - **Repeat and take the best.** Interference from other programs can only slow you down, so the minimum is the cleanest figure. `bestof.py` automates it.
 - **Turn on optimization,** then make sure the compiler didn't delete your experiment.
-- **Name the machine.** These are from an M5 Max running macOS 27. @@LOADNOTE@@
+- **Name the machine.** These are from an M5 Max running macOS 27. Other jobs were running on it at the time, so each timing is the best of 12 rounds, and the busiest effects may be a little overstated.
 - **Yours will differ.** Look for the same *shapes*, at different places.
 
 #### The Memory Mountain
@@ -2060,32 +2082,55 @@ Before you read any numbers, some rules for honest measurement:
 
 *Figure 14. Load latency on an M5 Max. Dashed lines mark the cache sizes the system reports for the faster cores.*
 
-@@MOUNTAIN@@
+Read it from left to right, like a cross-section of the memory system:
+
+- **Up to 128 KB: 0.7 ns.** Everything fits in the L1 cache, and the line is perfectly flat. The step after it is exactly where the reported L1 size says it should be.
+- **256 KB to a few MB: about 3 to 8 ns.** This is L2. It drifts upward instead of staying flat, probably because more pages are in play than the fastest TLB can cover.
+- **Around 16 MB: a steep climb.** The data no longer fits in L2, or in the share of it that this program can hold on to.
+- **Beyond that: around 110 ns.** That's the trip to DRAM. It's about 160 times slower than L1, from the same line of C.
+
+With the chain laid out *in order* instead of shuffled, 256 MB took under 9 ns per load in a quick test. It's the same memory and the same number of loads, but now the prefetcher can see what's coming.
 
 #### Strides
 
 `stride.c` walks through 256 MiB, touching one integer every so many bytes:
 
 ```text
-@@STRIDE@@
+  stride   ns/touch
+       4       0.25
+       8       0.25
+      16       0.26
+      32       0.44
+      64       0.82
+     128       1.87
+     256       3.87
+     512       4.50
+    1024       3.65
+    2048       4.15
+    4096       4.10
 ```
 
-@@STRIDENOTE@@
+Up to 16 bytes, the cost per touch is flat: many touches share each line, and the core itself is the limit. Then it climbs, because each doubling means fewer touches to share the cost of a line. From about 256 bytes on, it stops growing. Every touch already needs a new line, and skipping further can't make it worse. In exchange for one byte or for a hundred, the memory system delivers the same whole line.
 
 #### Rows and Columns
 
 ```text
-@@MATRIX@@
+rows        3.4 ms
+columns   225.2 ms  (same answer: yes)
 ```
 
-@@MATRIXNOTE@@
+The columns are 66 times slower. Three effects stack up:
+
+1. Every step down a column needs a different cache line.
+2. The compiler can use vector instructions for the row version, adding several numbers at once, but not for the columns.
+3. $N$ is 8,192, so rows are exactly 32 KB apart, and the elements of a column crowd into a few cache sets. That's the power-of-two trap from Section 13. Part (c) of the exercise lets you see how much it contributes.
 
 #### False Sharing and Page Faults, Again
 
 You saw these numbers in Sections 15 and 21. Run them yourself now, and ask of each: what's the machine being made to wait for?
 
 - **False sharing:** a cache line traveling between two cores.
-- **Page faults:** the kernel, finding and clearing a page. @@FAULTNOTE@@
+- **Page faults:** the kernel, finding and clearing a page. On this machine that's about 0.65 µs per 16 KB page, and most programs pay it without ever knowing.
 
 #### What the Exercise Teaches
 
@@ -2891,12 +2936,12 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 
 **§35.** (a) Same offset, different base address: each program was loaded in its own 64 KiB. (b) A wake-up time. If nobody is ready but someone is asleep, set the alarm for the earliest wake-up and wait (`wfi`). (c) None of them: no program here uses `x18`. That's what makes such bugs so dangerous. They wait for the first program that does. (d) Ask it to print all 64 KiB in one call.
 
-**§36.** (a) Varies. (b) They drop dramatically, because the prefetcher sees a steady pattern. @@N8200@@
+**§36.** (a) Varies. (b) They drop dramatically, because the prefetcher sees a steady pattern. (c) The conflicts from Section 13 should ease, because rows are no longer a power of two apart. On the M5 Max, the column time fell from about 220 ms to 84 ms, although there was slightly *more* data.
 
 **§37.** Yes, it can. Shared libraries and other shared pages are counted once for every process that maps them.
 
 **§38.** (a) A virtual machine or strong sandbox; containers; a sandbox without network access (a network namespace or `seccomp`). (b) There's only one kernel. (c) They normally do: ASLR.
 
-**§39.** @@IPC@@ (b) No. It used only 1.1 s of processor time and waited for 8.9. Check disk, network and locks. (c) You can't tell. The averages (1.01 and 1.00) differ by much less than the spread.
+**§39.** (a) On the M5 Max, `matrix` had an IPC of about 0.3 and `branches` about 1.2. The first spends most of its time waiting for memory. (b) No. It used only 1.1 s of processor time and waited for 8.9. Check disk, network and locks. (c) You can't tell. The averages (1.01 and 1.00) differ by much less than the spread.
 
 **§40.** (a) The OOM killer ended it: `dmesg`. (b) Threads are stuck on a lock or an exhausted pool: get all stacks with `gdb -p` or `lldb -p`. (c) Thrashing: `vmstat 1`. (d) A race: rebuild with `-fsanitize=thread`.
