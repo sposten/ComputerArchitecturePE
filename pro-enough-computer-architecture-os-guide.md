@@ -12,7 +12,7 @@ The guide has five parts. **Part 1** goes from transistors to a working processo
 
 **Prerequisites:** you can read simple Python. A little C helps in Parts 2 and 3 (*The "Pro Enough" Guide to C*). Binary and hex are used everywhere; *The "Pro Enough" Guide to Discrete Math* teaches them in its Section 12.
 
-**What was tested:** every Python and C listing here was run on an Apple M5 Max Mac with macOS 27, and output shown is real output. Commands for Linux and Windows were checked against their documentation but not run for this edition, and the text says so where it matters.
+**What was tested:** every program in `code/` was run on an Apple M5 Max Mac with macOS 27, and output shown is real output. The short C fragments were compiled there too. Commands for Linux and Windows were not run for this edition.
 
 *Last updated: December 2026. The principles here are decades old and stable. Kernel versions, chip features and security mitigations are not, so check those against current documentation.*
 
@@ -499,7 +499,7 @@ That's a **pipeline**. Cut the processor from Section 7 at its five stages, put 
 
 The clock now only has to be long enough for the slowest *stage*. With the times from Section 7's exercise, that drops from 700 ps to 200 ps, plus a little for the new registers. Each instruction takes five short cycles, but one *finishes* every cycle, so CPI can approach 1 at 3.5 times the clock rate.
 
-It's not five times faster for two reasons. The stages aren't equal, and the registers cost time too. The third reason is more interesting: instructions depend on each other.
+It's not five times faster, for three reasons. The stages aren't equal. The registers between them cost time too. And the interesting one: instructions depend on each other.
 
 #### Hazards
 
@@ -2463,6 +2463,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Bandwidth:** How much data moves per second.
 - **Bank:** An independent section of a DRAM chip with its own row buffer.
 - **Belady's anomaly:** More memory causing more page faults, possible with FIFO.
+- **Best fit / first fit:** Allocator policies: the smallest gap that works, or the first one found.
 - **Big-endian / little-endian:** Storing a number's highest or lowest byte first.
 - **Blocked:** The state of a thread waiting for something other than the processor.
 - **Bobbin:** This guide's toy kernel.
@@ -2501,6 +2502,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Container:** A process (or several) with a restricted view of the system, sharing the host's kernel.
 - **Context switch:** Saving one thread's state and loading another's.
 - **Convoy effect:** Short jobs stuck behind a long one.
+- **Cooperative multitasking:** Programs keep the processor until they give it up. The opposite of preemption.
 - **Copy-on-write (COW):** Sharing data until someone writes, then copying only what changes.
 - **Core:** One complete processor on a chip.
 - **CPI / IPC:** Cycles per instruction, and instructions per cycle.
@@ -2517,9 +2519,10 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Decoder:** A circuit that turns a number into a selection, or an instruction into control signals.
 - **Demand paging:** Supplying memory pages only when they're first touched.
 - **Directory (coherence):** A record of which cores hold which lines.
+- **Directory (file system):** A file that lists names and inode numbers.
 - **Dirty:** Changed in the cache or memory, but not yet written to the level below.
-- **dmesg:** A Linux command that prints kernel messages.
 - **DMA (direct memory access):** Devices reading and writing memory without the processor copying the data.
+- **dmesg:** A Linux command that prints kernel messages.
 - **DRAM:** Main memory that stores bits as charge on tiny capacitors.
 - **Driver:** Kernel or system code that operates a particular device.
 - **DriverKit:** Apple's framework for drivers that run outside the kernel.
@@ -2532,6 +2535,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **EL0–EL3:** Arm64's privilege levels.
 - **ELF, Mach-O, PE:** The executable file formats of Linux, macOS and Windows.
 - **ENIAC:** An early electronic computer, completed in 1945.
+- **ENOENT:** The Unix error code for "no such file or directory."
 - **epoll, kqueue, I/O completion ports:** Ways to wait for many I/O events at once on Linux, macOS/BSD and Windows.
 - **Eviction:** Removing something from a cache or from memory to make room.
 - **Exception:** A trap caused by the current instruction.
@@ -2557,6 +2561,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **fs_usage:** A macOS tool that shows file system activity live.
 - **fsync:** A system call that forces a file's data toward the storage device.
 - **Full adder:** A circuit that adds two bits and a carry.
+- **funct3, funct7:** RISC-V instruction fields that select a member of an instruction family.
 - **Futex:** The Linux system call underneath most locks.
 
 ### G
@@ -2570,6 +2575,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Hard link:** An additional name for the same file.
 - **Hazard:** A reason that an instruction can't proceed on schedule in a pipeline.
 - **Heap:** The region from which `malloc` allocates.
+- **htop:** A friendlier version of `top`.
 - **Huge page:** A page much larger than normal, such as 2 MiB.
 - **Hybrid kernel:** A label for designs between monolithic and microkernel.
 - **Hyper-Threading:** Intel's name for SMT.
@@ -2581,10 +2587,14 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Immediate:** A constant stored inside an instruction.
 - **initramfs:** A small temporary file system used while Linux starts.
 - **Inode:** The record describing a file: everything but its name.
+- **In-order core:** One that starts instructions strictly in program order.
+- **Instruction scheduling:** Reordering instructions, usually by the compiler, to avoid stalls.
 - **Instruments:** Apple's profiling application, part of Xcode.
 - **Interrupt:** A trap caused by something outside the current instruction.
-- **io_uring:** A Linux interface for submitting I/O requests in batches.
 - **IOMMU:** Hardware that translates and restricts device access to memory.
+- **iostat:** A tool that shows disk activity.
+- **io_uring:** A Linux interface for submitting I/O requests in batches.
+- **Iron law:** Time equals instructions times cycles per instruction times seconds per cycle.
 - **ISA (instruction set architecture):** The instructions and behavior that a processor promises.
 
 ### J
@@ -2609,8 +2619,10 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Load-store architecture:** One where only loads and stores access memory.
 - **Load-use hazard:** Needing a loaded value in the very next instruction.
 - **Locality:** The tendency to reuse data (temporal) or its neighbors (spatial).
+- **Longterm release:** A Linux kernel version maintained for years.
 - **Lost wakeup:** A signal that arrives just before the waiter goes to sleep, and is missed.
 - **LRU (least recently used):** Evicting whatever was used longest ago.
+- **lsof:** A tool that lists open files.
 
 ### M
 
@@ -2621,6 +2633,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **mcause, mepc, mie, mip, mscratch, mstatus, mtval, mtvec:** The RISC-V machine-mode registers for trap reason, return address, interrupt enables, pending interrupts, scratch space, status, extra detail, and handler address.
 - **Meltdown:** A 2018 attack that read kernel memory through speculative execution.
 - **Memory controller:** The circuit that schedules requests to DRAM.
+- **Memory map:** The list of which addresses lead to which memory or device.
 - **Memory model:** The rules for the order in which threads may see each other's writes.
 - **Memory tagging:** Hardware that marks memory and pointers with small tags to catch stray accesses.
 - **MESI:** A coherence protocol with states Modified, Exclusive, Shared and Invalid.
@@ -2628,8 +2641,9 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Microarchitecture:** How a particular chip implements its ISA.
 - **Microcode:** Small internal programs that implement some instructions, updatable on many processors.
 - **Microkernel:** A kernel with only the bare minimum inside.
-- **MMIO (memory-mapped I/O):** Controlling devices by reading and writing special addresses.
+- **Misprediction:** A wrong guess about a branch, which costs the work done since.
 - **mmap:** A system call that maps files or fresh memory into a process.
+- **MMIO (memory-mapped I/O):** Controlling devices by reading and writing special addresses.
 - **Monolithic kernel:** One with drivers and file systems inside.
 - **mret:** The RISC-V instruction that returns from a machine-mode trap.
 - **mtime / mtimecmp:** The RISC-V timer and its alarm setting.
@@ -2652,6 +2666,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **OOM killer:** The Linux mechanism that ends a process when memory runs out.
 - **Opcode:** The bits that identify an instruction's type.
 - **Optimal replacement:** Evicting the page needed furthest in the future. A yardstick, not a practical policy.
+- **Orphan:** A process whose parent has exited.
 - **Out-of-order execution:** Starting instructions as their inputs become ready rather than in program order.
 - **Overcommit:** Promising more memory than exists.
 
@@ -2692,6 +2707,7 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 ### R
 
 - **Race condition:** A bug where the result depends on timing.
+- **rd, rs1, rs2:** The destination and source register fields of a RISC-V instruction.
 - **Refresh:** Rewriting DRAM regularly so its charge doesn't leak away.
 - **Register:** A small storage location inside the processor.
 - **Register file:** The set of registers with its read and write ports.
@@ -2700,10 +2716,13 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Resident set:** The part of a process's memory that's really in RAM.
 - **Response time:** Time from arrival to first running.
 - **Retire:** To make an instruction's results official.
+- **Return stack:** A small predictor that remembers where function calls came from.
 - **RISC:** Reduced instruction set computer: a design style with simple, regular instructions.
 - **RISC-V:** An open, royalty-free instruction set.
 - **Row buffer:** The open row in a DRAM bank.
+- **Row hit / row conflict:** A DRAM access whose row is already open, or that must first close another.
 - **Rowhammer:** Flipping bits in DRAM by repeatedly activating nearby rows.
+- **Rust:** A systems language whose compiler prevents most memory errors and data races.
 - **RV32I:** The 32-bit base integer instruction set of RISC-V.
 - **RVA23:** A RISC-V profile listing required extensions for application processors.
 
@@ -2786,12 +2805,14 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 - **Virtual address:** The address a program uses, translated by hardware.
 - **Virtual machine:** A simulated computer that runs its own kernel.
 - **Virtual memory:** Giving each process its own address space, backed by RAM and disk.
+- **vmstat:** A Linux tool that shows memory, swapping and processor activity.
 - **volatile:** A C keyword for accesses that must really happen, such as device registers. Not a threading tool.
 
 ### W
 
 - **Way:** One of the places within a cache set.
 - **wfi:** The RISC-V "wait for interrupt" instruction.
+- **Work stealing:** Idle cores taking waiting threads from busy ones.
 - **Working set:** The pages that a program is actively using.
 - **Write-allocate:** Fetching a line into the cache on a write miss.
 - **Write-back / write-through:** Updating memory only on eviction, or on every write.
@@ -2888,13 +2909,13 @@ Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just ab
 
 **§11.** (a) 5 cycles: A takes 4 and B follows, while C and D finish in the first 2. (b) 6: both loads together (4), both `add`s (1), then `t4` (1). (c) `mul` to the first `sw`, and `add` to the second `sw`. (Both `sw`s also need `s0`.)
 
-**§12.** (a) The leak isn't in `value`. It's in *which* cache line was loaded. (b) The time shows how many leading characters are right, so an attacker can guess one at a time. Compare every character no matter what, using a library's constant-time comparison, and store password hashes instead of passwords.
+**§12.** (a) The leak isn't in `value`. It's in *which* cache line was loaded. (b) The time shows how many leading characters are right, so an attacker can guess one at a time. Compare every character no matter what, using a library's constant-time comparison, and store password hashes instead of passwords. (c) Varies by processor and kernel version.
 
-**§13.** (a) $32{,}768 / (64 \times 8) = 64$ sets: 6 offset, 6 index, 20 tag bits. (b) Tag `0x1000F`, index 11 (`0xB`), offset 4. (c) A multiple of $64 \times 64 = 4{,}096$ bytes.
+**§13.** (a) $32{,}768 / (64 \times 8) = 64$ sets: 6 offset, 6 index, 20 tag bits. (b) Tag `0x1000F`, index 11 (`0xB`), offset 4. (c) A multiple of $64 \times 64 = 4{,}096$ bytes. (d) It returns `(65551, 11, 4)`, and 65551 is `0x1000F`.
 
 **§14.** (a) $3 + 0.08 \times 200 = 19$ cycles. With L2: $3 + 0.08 \times (12 + 0.25 \times 200) = 7.96$. (b) 1,000 lines, against 63. (c) Rows 12.5%, because eight words share a line. Columns stay at 100%.
 
-**§15.** (a) As core 0 / core 1: E/I, S/S, M/I, S/S, I/M. (b) It's 32 bytes, so one line (or two if it straddles a boundary), and all eight threads fight over it: false sharing.
+**§15.** (a) As core 0 / core 1: E/I, S/S, M/I, S/S, I/M. (b) It's 32 bytes, so one line (or two if it straddles a boundary), and all eight threads fight over it: false sharing. (c) Varies. The biggest improvement should come at the line size, or at half of it as on the M5 Max.
 
 **§16.** (a) Whichever order you choose, the last read comes after both writes, so it sees a 1. (b) `flag` = 1 with `data` = 0. The writer's stores may have become visible out of order, or the reader's loads may have run out of order. (c) Only store buffering. x86-64 keeps stores in order and loads in order.
 
