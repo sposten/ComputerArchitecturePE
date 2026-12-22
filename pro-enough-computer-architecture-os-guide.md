@@ -862,7 +862,7 @@ C++ offers `std::hardware_destructive_interference_size` for this, where the lib
 > [!CAUTION]
 > Coherence is about **one** location at a time. It doesn't promise that writes to *different* locations appear in the order you wrote them. That's the next section, and mixing the two up causes real bugs.
 
-> **Try It Yourself (6 mins):** Two cores start with line L invalid. Give the MESI state in each core after each step: core 0 reads L, core 1 reads L, core 0 writes L, core 1 reads L, core 1 writes L. (b) An `int hits[8]` array has one slot per thread. How many cache lines does it use, and what's the likely problem? (c) Find your machine's line size, then change `LOOPS` in the program and rerun it. Does the step appear where you expect?
+> **Try It Yourself (6 mins):** (a) Two cores start with line L invalid. Give the MESI state in each core after each step: core 0 reads L, core 1 reads L, core 0 writes L, core 1 reads L, core 1 writes L. (b) An `int hits[8]` array has one slot per thread. How many cache lines does it use, and what's the likely problem? (c) Find your machine's line size, then change `LOOPS` in the program and rerun it. Does the step appear where you expect?
 
 ### 16. Memory Ordering: When "Before" Isn't
 
@@ -1855,7 +1855,7 @@ The simulator agreed exactly. When a prediction and a simulation agree, you unde
 
 Now the interesting question: would a bigger cache fix the columns? Double it to 2 KiB and there are 64 sets, so a column visits four of them, with room for 8 lines. Still 100%. You'd need room for all 64 lines *in the sets the column actually visits*. More ways help as much as more size. Changing the loop order costs nothing at all.
 
-> **Try It Yourself (10 mins):** (a) How big would a two-way cache with 16-byte lines have to be for the column walk to reach 25%? Reason first, then test. (b) Keep 1 KiB and make it fully associative (`ways=64`). Does the column walk improve? (c) Give the matrix rows of 260 bytes instead of 256 by changing the steps and the space reserved. What happens to the column walk at 16 KiB, and why?
+> **Try It Yourself (10 mins):** (a) How big would a two-way cache with 16-byte lines have to be for the column walk to reach 25%? Reason first, then test. (b) Keep 1 KiB and make it fully associative (`ways=64`). Does the column walk improve? (c) Give the matrix rows of 260 bytes instead of 256 by changing the steps and the space reserved. What happens to the column walk in the same 1 KiB cache, and why?
 
 ### 34. Traps, a Timer and a Fence
 
@@ -2307,3 +2307,596 @@ You started with a switch, built an adder and a register from it, and ended with
 Where next? *The "Pro Enough" Guide to Compiler Design* covers the layer just above, *Modern GPU Design* a very different kind of processor, *Reverse Engineering* the art of reading what's already compiled, and *Embedded Electronics* the place where you *are* the operating system. If Bobbin was fun, look at MIT's xv6, a complete small Unix for RISC-V. You'll recognize more of it than you expect.
 
 > **Try It Yourself (6 mins):** Diagnose each in one sentence and name your first command. (a) A program exits with status 137 on a small cloud server. (b) A web service stops answering; it uses 0% CPU and has 200 threads. (c) A program runs 20 times slower than yesterday, and the disk light is always on. (d) A test fails about once in 500 runs, never under the debugger.
+
+## Appendix A: The "Pro Enough" Computer Architecture & OS Cheat Sheet
+
+### Formulas
+
+| To find | Use | Example |
+| :--- | :--- | :--- |
+| Run time | instructions × CPI ÷ clock rate | $10^9 \times 0.6 / 4\ \text{GHz} = 0.15$ s |
+| Speedup of a part (Amdahl) | $1/((1-p) + p/s)$ | $p=0.2$, $s=10$: 1.22 |
+| Average memory access time | hit time + miss rate × penalty | $4 + 0.05 \times 74 = 7.7$ cycles |
+| Real CPI | base + stalls per instruction | $0.4 + 0.2 \times 0.03 \times 15 = 0.49$ |
+| Number of cache sets | size ÷ (line × ways) | 32 KiB ÷ (64 × 8) = 64 |
+| Offset / index bits | $\log_2$ line / $\log_2$ sets | 6 / 6 |
+| TLB reach | entries × page size | 2,000 × 4 KiB ≈ 8 MB |
+| Requests in flight (Little) | bandwidth × latency ÷ line | 96 GB/s × 100 ns ÷ 64 = 150 |
+| Average disk rotation wait | half a turn | 7,200 rpm: 4.2 ms |
+| Switching overhead | switch ÷ (switch + slice) | 5 µs and 50 µs: 9% |
+
+### Numbers Worth Remembering
+
+| Thing | Rough size |
+| :--- | :--- |
+| One cycle at 4 GHz | 0.25 ns |
+| L1 / L2 / DRAM load | 1 / 5 / 100 ns |
+| Branch misprediction | 10–20 cycles |
+| System call | around 100 ns and up |
+| Context switch | about a microsecond or more, plus cold caches |
+| SSD random read | tens to about 100 µs |
+| Disk random read | about 10 ms |
+| Cache line | 64 bytes (128 on Apple silicon) |
+| Page | 4 KiB (16 KiB on Apple silicon) |
+
+### RV32I at a Glance
+
+| Job | Instructions |
+| :--- | :--- |
+| Arithmetic | `add sub addi lui auipc` |
+| Logic and shifts | `and or xor andi ori xori sll srl sra slli srli srai` |
+| Compare into a register | `slt sltu slti sltiu` |
+| Load / store | `lb lh lw lbu lhu` / `sb sh sw` |
+| Branch | `beq bne blt bge bltu bgeu` |
+| Jump | `jal jalr` |
+| System | `ecall ebreak fence` (privileged: `mret wfi`; Zicsr extension: `csrrw csrrs csrrc`) |
+
+### Thimble and Bobbin
+
+| Job | Command (in `code/thimble`) |
+| :--- | :--- |
+| Run a bare program | `python3 run.py programs/hello.s` |
+| See machine code | `python3 asm.py programs/hello.s` |
+| Boot the kernel | `python3 run_bobbin.py 300 spinner primes rogue` |
+| Pipeline, predictors, cache | `python3 timing.py` |
+| Run the tests | `python3 test_thimble.py` |
+| System calls (`a7`) | 1 write(`a0` buffer, `a1` length), 2 exit, 3 yield, 4 getpid |
+
+### Looking at a Live System
+
+| Question | Linux | macOS |
+| :--- | :--- | :--- |
+| Processor and caches | `lscpu` | `sysctl hw machdep.cpu` |
+| Page size | `getconf PAGESIZE` | `getconf PAGESIZE` |
+| Who's using CPU and memory? | `top` or `htop` | `top` or Activity Monitor |
+| Swapping? | `vmstat 1`, `free -h` | `vm_stat 1`, `sysctl vm.swapusage` |
+| Time, memory, faults of one run | `/usr/bin/time -v cmd` | `/usr/bin/time -l cmd` |
+| Cycles, IPC, misses | `perf stat cmd` | Instruments (CPU Counters) |
+| Where does time go? | `perf record -g cmd` | `sample pid`, Instruments |
+| System calls | `strace -f cmd` | `sudo fs_usage -w pid` (file activity) |
+| Every thread's stack | `gdb -p pid`, `thread apply all bt` | `lldb -p pid`, `bt all` |
+| Open files | `lsof -p pid` | `lsof -p pid` |
+| Kernel messages | `dmesg` | `log show --last 5m` |
+
+### Quick Diagnosis
+
+| Symptom | First suspect | First move |
+| :--- | :--- | :--- |
+| Segmentation fault | Bad pointer | AddressSanitizer |
+| Exit status 137 | Out of memory, killed | `dmesg` |
+| 0% CPU, stuck | Lock or I/O wait | All threads' stacks |
+| 100% CPU, stuck | Endless loop | Sample the stack |
+| Slow, low IPC | Cache misses | Access order, data layout |
+| Slower with more threads | Lock contention, false sharing | Per-thread data, padding |
+| Different answer each run | Data race | ThreadSanitizer |
+| Works on x86, fails on Arm | Memory ordering | Locks or acquire/release |
+
+## Appendix B: The "Pro Enough" Glossary
+
+### A
+
+- **ABI (application binary interface):** The machine-level agreement between compiled pieces: calling convention, data layout, system call rules.
+- **Acquire / release:** A pair of memory orderings. Once an acquire load sees a value stored with release, everything written before that store is visible too.
+- **AddressSanitizer (ASan):** A compiler option that detects overflows, use after free and similar memory errors at run time.
+- **Allocator:** The library code behind `malloc` that divides big pieces of memory into small ones.
+- **ALU (arithmetic logic unit):** The circuit that adds, subtracts and does bitwise logic.
+- **AMAT (average memory access time):** Hit time plus miss rate times miss penalty.
+- **Amdahl's law:** The limit on total speedup when only part of a program gets faster.
+- **APFS (Apple File System):** Apple's copy-on-write file system.
+- **AppArmor:** A Linux security module that restricts programs by policy.
+- **APX (Advanced Performance Extensions):** An Intel extension that doubles x86-64's general registers to 32.
+- **Architecture:** The contract a processor offers to software. See ISA.
+- **Arena:** A block from which many objects are allocated and then freed all at once.
+- **Arm64 (AArch64):** The 64-bit Arm instruction set, used in phones, Apple silicon and many servers.
+- **ASLR (address space layout randomization):** Loading code and data at random addresses, to make attacks harder.
+- **Assembler:** A program that turns assembly text into machine code.
+- **Associativity:** How many places in a cache a given line may occupy.
+- **Atomic operation:** One that other threads can never see half done.
+
+### B
+
+- **Bandwidth:** How much data moves per second.
+- **Bank:** An independent section of a DRAM chip with its own row buffer.
+- **Belady's anomaly:** More memory causing more page faults, possible with FIFO.
+- **Big-endian / little-endian:** Storing a number's highest or lowest byte first.
+- **Blocked:** The state of a thread waiting for something other than the processor.
+- **Bobbin:** This guide's toy kernel.
+- **Boot loader:** The program that loads the kernel into memory.
+- **Bounded buffer:** A fixed-size queue between producers and consumers.
+- **BPF:** A way to run small verified programs inside the Linux kernel.
+- **Branch prediction:** Guessing which way a branch will go before it's known.
+- **BSD:** A family of Unix systems. Part of its code lives on in macOS.
+- **BTB (branch target buffer):** Remembers where branches jumped to.
+- **Btrfs:** A Linux copy-on-write file system.
+- **Burst:** A group of consecutive transfers from one DRAM access.
+- **Bus error:** A memory access that the system can't carry out, even though the address may be mapped.
+
+### C
+
+- **Cache:** Small, fast memory holding copies of recently used data.
+- **Cache coherence:** The guarantee that all cores agree on the value and write order of each single location.
+- **Cache line:** The fixed-size block that caches move and track.
+- **Callee / caller:** The function being called, and the one calling it.
+- **Calling convention:** The rules for passing arguments and preserving registers.
+- **Capabilities (Linux):** Separate pieces of the root user's power.
+- **Carry-lookahead:** An adder design that computes carries in parallel.
+- **CFS (Completely Fair Scheduler):** Linux's main scheduler before the move to EEVDF.
+- **cgroups:** A Linux feature that limits the resources a group of processes may use.
+- **Channel:** An independent path between a memory controller and memory.
+- **CLINT:** The simple timer and software-interrupt device on many RISC-V systems, whose timer registers Thimble imitates.
+- **Clock algorithm:** Page replacement that approximates LRU with one "used" bit per page.
+- **CMOS:** The circuit style that pairs PMOS and NMOS transistors.
+- **Coalescing:** Merging neighboring free blocks in an allocator.
+- **Commit record:** The small journal write that makes a set of changes official.
+- **Compare-and-swap:** An atomic instruction that changes a value only if it equals an expected one.
+- **Compiler Explorer:** A website that shows compiled machine code next to its source.
+- **Condition variable:** A way for threads to sleep until shared state changes.
+- **Conflict / capacity / compulsory miss:** A cache miss because a set is full, the cache is too small, or the data was never seen before.
+- **Constant-time code:** Code whose running time doesn't depend on secret values.
+- **Container:** A process (or several) with a restricted view of the system, sharing the host's kernel.
+- **Context switch:** Saving one thread's state and loading another's.
+- **Convoy effect:** Short jobs stuck behind a long one.
+- **Copy-on-write (COW):** Sharing data until someone writes, then copying only what changes.
+- **Core:** One complete processor on a chip.
+- **CPI / IPC:** Cycles per instruction, and instructions per cycle.
+- **Critical path:** The slowest route through a circuit. It limits the clock rate.
+- **Critical section:** Code that only one thread may execute at a time.
+- **CSR (control and status register):** A special RISC-V register that controls the processor.
+
+### D
+
+- **Data race:** Two threads accessing one location at the same time without synchronization, with at least one writing.
+- **Datapath:** The parts of a processor through which data flows.
+- **DDR5:** The current mainstream standard for PC and server memory.
+- **Deadlock:** A circle of threads each waiting for the next.
+- **Decoder:** A circuit that turns a number into a selection, or an instruction into control signals.
+- **Demand paging:** Supplying memory pages only when they're first touched.
+- **Directory (coherence):** A record of which cores hold which lines.
+- **Dirty:** Changed in the cache or memory, but not yet written to the level below.
+- **dmesg:** A Linux command that prints kernel messages.
+- **DMA (direct memory access):** Devices reading and writing memory without the processor copying the data.
+- **DRAM:** Main memory that stores bits as charge on tiny capacitors.
+- **Driver:** Kernel or system code that operates a particular device.
+- **DriverKit:** Apple's framework for drivers that run outside the kernel.
+- **dtruss:** A macOS tool for tracing system calls, limited by System Integrity Protection.
+
+### E
+
+- **ECC (error-correcting code):** Extra bits that let memory detect and fix errors.
+- **EEVDF (earliest eligible virtual deadline first):** The algorithm behind Linux's current default scheduler.
+- **EL0–EL3:** Arm64's privilege levels.
+- **ELF, Mach-O, PE:** The executable file formats of Linux, macOS and Windows.
+- **ENIAC:** An early electronic computer, completed in 1945.
+- **epoll, kqueue, I/O completion ports:** Ways to wait for many I/O events at once on Linux, macOS/BSD and Windows.
+- **Eviction:** Removing something from a cache or from memory to make room.
+- **Exception:** A trap caused by the current instruction.
+- **exec:** Replacing a process's program with another.
+- **ext4:** The most common traditional Linux file system.
+- **Extent:** A run of consecutive disk blocks recorded as one entry.
+
+### F
+
+- **False sharing:** Threads slowing each other down by writing different variables in the same cache line.
+- **Fault:** An exception that may be fixed and retried, such as a page fault.
+- **FCFS, SJF, SRTF, RR:** Scheduling policies: first come first served, shortest job first, shortest remaining time first, round robin.
+- **Fetch, decode, execute, memory, write back:** The five classic steps of an instruction.
+- **FIFO:** First in, first out.
+- **Firmware:** Software stored in a device or on the motherboard that runs before the operating system.
+- **Flag:** A one-bit result such as zero or carry.
+- **Flame graph:** A picture of profiler samples in which width means time.
+- **Flash translation layer:** An SSD's internal map from block numbers to physical locations.
+- **Flip-flop:** A circuit that stores one bit and changes only on a clock edge.
+- **fork:** Creating a copy of the current process.
+- **Forwarding (bypassing):** Sending a result straight to the next instruction before it's written to a register.
+- **Fragmentation:** Free memory wasted because it's in pieces (external) or because blocks are rounded up (internal).
+- **fs_usage:** A macOS tool that shows file system activity live.
+- **fsync:** A system call that forces a file's data toward the storage device.
+- **Full adder:** A circuit that adds two bits and a carry.
+- **Futex:** The Linux system call underneath most locks.
+
+### G
+
+- **Gate:** A small circuit computing a logical function. Also, the control terminal of a transistor.
+- **gdb, lldb:** Command-line debuggers.
+- **gshare:** A branch predictor indexed by the branch address combined with recent history.
+
+### H
+
+- **Hard link:** An additional name for the same file.
+- **Hazard:** A reason that an instruction can't proceed on schedule in a pipeline.
+- **Heap:** The region from which `malloc` allocates.
+- **Huge page:** A page much larger than normal, such as 2 MiB.
+- **Hybrid kernel:** A label for designs between monolithic and microkernel.
+- **Hyper-Threading:** Intel's name for SMT.
+- **Hypervisor:** Software that runs virtual machines.
+
+### I
+
+- **iBoot:** Apple's boot loader stage that verifies and loads the kernel.
+- **Immediate:** A constant stored inside an instruction.
+- **initramfs:** A small temporary file system used while Linux starts.
+- **Inode:** The record describing a file: everything but its name.
+- **Instruments:** Apple's profiling application, part of Xcode.
+- **Interrupt:** A trap caused by something outside the current instruction.
+- **io_uring:** A Linux interface for submitting I/O requests in batches.
+- **IOMMU:** Hardware that translates and restricts device access to memory.
+- **ISA (instruction set architecture):** The instructions and behavior that a processor promises.
+
+### J
+
+- **jemalloc, tcmalloc, mimalloc:** Popular replacement memory allocators.
+- **Journaling:** Writing planned changes to a log before making them, to survive crashes.
+
+### K
+
+- **Kernel:** The privileged core of an operating system.
+
+### L
+
+- **L1, L2, last-level cache:** Cache levels, from smallest and fastest to largest.
+- **Latch:** A circuit that stores a bit and passes its input through while enabled.
+- **Latency:** How long one thing takes.
+- **launchd:** The first process on macOS.
+- **Least privilege:** Giving each part only the access that it needs.
+- **Little's law:** Items in a system equal arrival rate times time spent inside.
+- **Livelock:** Threads that stay busy reacting to each other without progress.
+- **LLVM / Clang:** A widely used compiler toolkit and its C-family compiler.
+- **Load-store architecture:** One where only loads and stores access memory.
+- **Load-use hazard:** Needing a loaded value in the very next instruction.
+- **Locality:** The tendency to reuse data (temporal) or its neighbors (spatial).
+- **Lost wakeup:** A signal that arrives just before the waiter goes to sleep, and is missed.
+- **LRU (least recently used):** Evicting whatever was used longest ago.
+
+### M
+
+- **Mach:** The research kernel that is one ancestor of XNU.
+- **Machine mode (M):** RISC-V's most privileged level.
+- **Major / minor fault:** A page fault that does or doesn't need to wait for storage.
+- **Mandatory access control:** Security policy that programs and users can't override.
+- **mcause, mepc, mie, mip, mscratch, mstatus, mtval, mtvec:** The RISC-V machine-mode registers for trap reason, return address, interrupt enables, pending interrupts, scratch space, status, extra detail, and handler address.
+- **Meltdown:** A 2018 attack that read kernel memory through speculative execution.
+- **Memory controller:** The circuit that schedules requests to DRAM.
+- **Memory model:** The rules for the order in which threads may see each other's writes.
+- **Memory tagging:** Hardware that marks memory and pointers with small tags to catch stray accesses.
+- **MESI:** A coherence protocol with states Modified, Exclusive, Shared and Invalid.
+- **Metastability:** A flip-flop hovering between 0 and 1 after a badly timed input.
+- **Microarchitecture:** How a particular chip implements its ISA.
+- **Microcode:** Small internal programs that implement some instructions, updatable on many processors.
+- **Microkernel:** A kernel with only the bare minimum inside.
+- **MMIO (memory-mapped I/O):** Controlling devices by reading and writing special addresses.
+- **mmap:** A system call that maps files or fresh memory into a process.
+- **Monolithic kernel:** One with drivers and file systems inside.
+- **mret:** The RISC-V instruction that returns from a machine-mode trap.
+- **mtime / mtimecmp:** The RISC-V timer and its alarm setting.
+- **Mutex:** A lock that one thread can hold at a time.
+- **Mux (multiplexer):** A circuit that selects one of several inputs.
+
+### N
+
+- **Namespace (Linux):** A private view of some system resource, used by containers.
+- **NAND:** A gate whose output is 0 only when all inputs are 1. Every other gate can be built from it.
+- **nice:** A command and value that lower or raise a process's scheduling weight.
+- **NMOS / PMOS:** Transistors that turn on with a high or a low gate, respectively.
+- **NT:** The kernel family behind modern Windows.
+- **NTFS, ReFS:** Windows file systems.
+- **NVMe:** The protocol for SSDs attached by PCI Express.
+
+### O
+
+- **Offset, index, tag:** The three parts into which a cache divides an address.
+- **OOM killer:** The Linux mechanism that ends a process when memory runs out.
+- **Opcode:** The bits that identify an instruction's type.
+- **Optimal replacement:** Evicting the page needed furthest in the future. A yardstick, not a practical policy.
+- **Out-of-order execution:** Starting instructions as their inputs become ready rather than in program order.
+- **Overcommit:** Promising more memory than exists.
+
+### P
+
+- **Page:** The unit of virtual memory, commonly 4 or 16 KiB.
+- **Page cache:** The kernel's in-memory copy of file data.
+- **Page fault:** The exception raised when an address can't be translated or isn't allowed.
+- **Page table, page table entry (PTE):** The map from virtual to physical pages, and one line of it.
+- **PCB (process control block):** The kernel's record of a process or thread.
+- **PCI Express (PCIe):** The standard high-speed connection for SSDs, graphics cards and other devices.
+- **perf:** Linux's profiling and counter tool.
+- **Performance counter:** A hardware register that counts events such as cache misses.
+- **Physical address:** A real location in memory or a device.
+- **PID:** Process identifier.
+- **Pipeline:** Overlapping the steps of several instructions.
+- **PMP (physical memory protection):** RISC-V's address-range permissions, set by machine mode.
+- **Pointer authentication:** Arm hardware that signs pointers to detect tampering.
+- **Polling:** Repeatedly asking whether something is ready.
+- **posix_spawn:** A combined alternative to `fork` and `exec`.
+- **Precise exception:** One where all earlier instructions are complete and no later ones have had visible effects.
+- **Preemption:** Taking the processor away from a running thread.
+- **Prefetching:** Loading data before it's requested.
+- **Priority inversion / inheritance:** An important thread stuck behind an unimportant one, and the fix of lending it priority.
+- **Privilege level:** A processor mode that determines what's allowed.
+- **Process:** A running program with its own address space.
+- **Process Monitor:** A Microsoft Sysinternals tool that records file, registry and process activity.
+- **Program counter (pc):** The address of the current instruction.
+- **Pseudo-instruction:** An assembler convenience that expands to real instructions.
+
+### Q
+
+- **QEMU:** An open-source machine emulator. Thimble borrows its `virt` board's addresses.
+- **QNX, seL4:** Two well-known microkernels.
+- **Quality of service (QoS) class:** A label telling Apple's scheduler how urgent some work is.
+- **Quantum:** See time slice.
+
+### R
+
+- **Race condition:** A bug where the result depends on timing.
+- **Refresh:** Rewriting DRAM regularly so its charge doesn't leak away.
+- **Register:** A small storage location inside the processor.
+- **Register file:** The set of registers with its read and write ports.
+- **Register renaming:** Mapping register names to a larger set of physical registers, to remove false dependencies.
+- **Reorder buffer:** The structure that lets out-of-order results become official in order.
+- **Resident set:** The part of a process's memory that's really in RAM.
+- **Response time:** Time from arrival to first running.
+- **Retire:** To make an instruction's results official.
+- **RISC:** Reduced instruction set computer: a design style with simple, regular instructions.
+- **RISC-V:** An open, royalty-free instruction set.
+- **Row buffer:** The open row in a DRAM bank.
+- **Rowhammer:** Flipping bits in DRAM by repeatedly activating nearby rows.
+- **RV32I:** The 32-bit base integer instruction set of RISC-V.
+- **RVA23:** A RISC-V profile listing required extensions for application processors.
+
+### S
+
+- **Sampling profiler:** A tool that periodically records where a program is.
+- **Sandbox:** An environment with deliberately limited access.
+- **satp:** The RISC-V register that holds the root page table's location.
+- **sched_ext:** A Linux feature for writing schedulers in BPF, added in 6.12.
+- **Scheduler:** The part of a kernel that picks the next thread, or the part of a core that picks the next instruction.
+- **seccomp:** A Linux feature that lets a process give up system calls.
+- **Secure Boot:** Firmware checking signatures on boot software.
+- **Secure Enclave:** A separate security processor in Apple chips.
+- **Segmentation fault:** The signal for accessing memory you're not allowed to.
+- **SELinux:** A Linux mandatory access control system.
+- **Semaphore:** A counter that threads can wait on.
+- **Sequential consistency:** Behavior as if all threads' steps happened in one shared order.
+- **Set:** The group of places in a cache where a given line may go.
+- **Side channel:** A leak through timing, power or other behavior.
+- **Sign extension:** Widening a number while keeping its sign.
+- **Signal:** A Unix notification to a process, such as `SIGSEGV` or `SIGKILL`.
+- **SIMD:** Single instruction, multiple data: one instruction working on several values.
+- **Slab allocator:** A kernel allocator with a pool per object type.
+- **SMT (simultaneous multithreading):** Running two or more threads on one core at once.
+- **Snooping:** Keeping caches coherent by listening to shared requests.
+- **Spectre:** A class of attacks that trick a processor into leaking data through speculation.
+- **Speculation:** Doing work before knowing whether it's needed.
+- **Spinlock:** A lock that waits by looping.
+- **SRAM:** Fast memory built from transistor loops, used in caches.
+- **SSD:** A solid-state drive, made of flash memory.
+- **Stack:** Memory for function calls, one per thread.
+- **Stack canary:** A value placed to detect overwritten return addresses.
+- **Stall (bubble):** A cycle in which a pipeline stage does nothing.
+- **Starvation:** Never getting a turn.
+- **Store buffer:** Where a core holds stores until they reach the cache.
+- **strace:** A Linux tool that shows a program's system calls.
+- **Superscalar:** Able to start more than one instruction per cycle.
+- **Supervisor mode (S):** The RISC-V level for operating system kernels.
+- **Sv32:** RISC-V's two-level paging scheme for 32-bit addresses.
+- **Swap:** Disk space that holds pages moved out of memory.
+- **Symbolic link:** A file that contains the path of another.
+- **System call:** A program's request to the kernel.
+- **System Integrity Protection (SIP):** macOS restrictions that apply even to administrators.
+- **systemd:** The first process and service manager on most Linux systems.
+
+### T
+
+- **Test finisher:** The small QEMU device that Thimble's power switch imitates.
+- **Thimble:** This guide's toy computer.
+- **Thrashing:** Spending nearly all the time moving pages instead of working.
+- **Thread:** One flow of execution within a process.
+- **ThreadSanitizer (TSan):** A compiler option that detects data races.
+- **Throughput:** How much work finishes per unit of time.
+- **Tiling (blocking):** Processing data in cache-sized pieces.
+- **Time slice:** How long a thread may run before the scheduler steps in.
+- **Time-sharing:** Letting several users or programs share one computer by switching quickly.
+- **TLB (translation lookaside buffer):** A cache of recent address translations.
+- **TLB shootdown:** Making other cores discard stale translations.
+- **TPM:** A security chip that stores keys and boot measurements.
+- **Transistor:** An electronic switch, the basic part of a chip.
+- **Trap:** A controlled jump into privileged code.
+- **TRIM:** The command that tells an SSD which blocks are unused.
+- **TSO (total store order):** x86-64's fairly strict memory model.
+- **Turnaround time:** Time from arrival to completion.
+- **Two's complement:** The standard way to represent negative integers in binary.
+
+### U
+
+- **UART:** A simple serial port.
+- **UEFI:** Modern PC firmware.
+- **Unicorn:** An emulator library used here to cross-check Thimble.
+- **Unix:** The 1969 operating system whose ideas shaped Linux and macOS.
+- **Use after free:** Using memory that has already been released.
+- **User mode:** The restricted level at which ordinary programs run.
+- **uv:** A fast Python tool that can run scripts with temporary packages.
+
+### V
+
+- **vDSO:** A bit of kernel-provided code in every Linux process that answers some calls without a trap.
+- **Virtual address:** The address a program uses, translated by hardware.
+- **Virtual machine:** A simulated computer that runs its own kernel.
+- **Virtual memory:** Giving each process its own address space, backed by RAM and disk.
+- **volatile:** A C keyword for accesses that must really happen, such as device registers. Not a threading tool.
+
+### W
+
+- **Way:** One of the places within a cache set.
+- **wfi:** The RISC-V "wait for interrupt" instruction.
+- **Working set:** The pages that a program is actively using.
+- **Write-allocate:** Fetching a line into the cache on a write miss.
+- **Write-back / write-through:** Updating memory only on eviction, or on every write.
+- **WSL (Windows Subsystem for Linux):** A real Linux kernel in a light virtual machine on Windows (in version 2).
+
+### X
+
+- **x86-64:** The 64-bit instruction set of Intel and AMD processors.
+- **XFS:** A journaling Linux file system that's strong with large files.
+- **XNU:** The kernel of macOS and iOS.
+- **xv6:** MIT's small teaching operating system for RISC-V.
+
+### Z
+
+- **ZFS:** A copy-on-write file system with checksums and snapshots.
+- **Zicsr:** The RISC-V extension with instructions for control registers.
+- **Zig:** A programming language whose toolchain bundles LLVM. Used here as a cross-compiler.
+- **Zombie:** A finished process whose parent hasn't collected its exit status.
+
+## Appendix C: Where to Learn More
+
+### Reading the Classics Alongside
+
+| This guide | *Computer Organization and Design* (RISC-V) | *Operating Systems: Three Easy Pieces* | *Computer Systems: A Programmer's Perspective* |
+| :--- | :--- | :--- | :--- |
+| Part 1 (§3–7) | Instructions; arithmetic; the processor | – | Machine-level programs; processor architecture |
+| §8–12 | Performance; pipelining | – | Optimizing program performance |
+| §13–17 | Memory hierarchy; parallel processors | – | The memory hierarchy |
+| §18–23 | Virtual memory section | Virtualization | Exceptional control flow; virtual memory |
+| §24–25 | – | Concurrency | Concurrent programming |
+| §26–28 | – | Free-space management; Persistence | Dynamic memory; system-level I/O |
+
+### Books
+
+- ***Computer Organization and Design, RISC-V Edition*** (Patterson and Hennessy; 2nd edition, 2020): the standard first course. Its processor chapter is the full version of our Sections 7 and 9.
+- ***Computer Architecture: A Quantitative Approach*** (Hennessy, Patterson and Kozyrakis; 7th edition, 2025): the graduate-level sequel. Read it after the first one.
+- ***Computer Systems: A Programmer's Perspective*** (Bryant and O'Hallaron; 3rd edition): the best single book for programmers who want to know what's underneath. Uses x86-64.
+- ***Operating Systems: Three Easy Pieces*** (Remzi and Andrea Arpaci-Dusseau): free online, friendly, and full of simulators and homework. Start here for operating systems.
+- ***Modern Operating Systems*** (Tanenbaum and Bos) and ***Operating System Concepts*** (Silberschatz, Galvin and Gagne): the two traditional course texts, broad and thorough.
+- ***The Elements of Computing Systems*** (Nisan and Schocken; 2nd edition): build a computer from NAND gates to a small operating system. The book behind Nand to Tetris.
+- ***Code*** (Charles Petzold; 2nd edition): the gentlest route from flashlights to processors, for anyone.
+- ***The Linux Programming Interface*** (Michael Kerrisk; No Starch Press): the reference for Linux system calls.
+- ***Systems Performance*** (Brendan Gregg; 2nd edition): how professionals investigate slow systems.
+- ***The Art of Multiprocessor Programming*** (Herlihy, Shavit and others): locks and lock-free structures, properly.
+
+### Free Courses and Official Documents
+
+- **[Nand to Tetris](https://www.nand2tetris.org):** the course that goes with *The Elements of Computing Systems*.
+- **[MIT 6.1810](https://pdos.csail.mit.edu/6.1810/):** operating systems through xv6, with labs, lecture notes and the short xv6 book.
+- **[OSTEP](https://pages.cs.wisc.edu/~remzi/OSTEP/):** the free chapters and homework.
+- **[RISC-V specifications](https://docs.riscv.org/reference/home/index.html):** the ratified manuals. The unprivileged one is surprisingly readable.
+- **[Linux kernel documentation](https://docs.kernel.org):** start with the scheduler and memory-management guides.
+- **[Apple Platform Security](https://support.apple.com/guide/security/welcome/web)** and Apple's published **[XNU source](https://github.com/apple-oss-distributions/xnu)**.
+- **Microsoft Learn** on Windows processes, threads and memory, and the book ***Windows Internals*** for depth.
+- **[What Every Programmer Should Know About Memory](https://people.freebsd.org/~lstewart/articles/cpumemory.pdf)** (Ulrich Drepper, 2007): old numbers, lasting ideas.
+
+### Tools and Sites
+
+- **[Compiler Explorer](https://godbolt.org):** what did the compiler do?
+- **[Ripes](https://github.com/mortbopet/Ripes):** a visual RISC-V pipeline and cache simulator. An ideal companion to Section 9.
+- **[RARS](https://github.com/TheThirdOne/rars):** a RISC-V assembler and simulator for learning.
+- **[CPUlator](https://cpulator.01xz.net):** simulators for several processors in the browser.
+- **[Chips and Cheese](https://chipsandcheese.com):** detailed measurements of real processors.
+- **[LWN.net](https://lwn.net):** the best reporting on the Linux kernel.
+- **[Brendan Gregg's site](https://www.brendangregg.com):** profiling methods and flame graphs.
+- **[OSDev Wiki](https://wiki.osdev.org):** for when you want your kernel to boot on a real PC.
+- **[Computer History Museum](https://computerhistory.org):** the stories behind the 90-second version.
+
+### Sibling Guides
+
+*The "Pro Enough" Guide to C*, *Electronics Fundamentals*, *Discrete Math*, *Compiler Design*, *Modern GPU Design*, *Reverse Engineering*, *VMs, Docker & Kubernetes*, *New User's Guide to Linux* and *Algorithms & Data Structures* all connect directly to this one.
+
+## Appendix D: Answers to the Try It Yourself Problems
+
+**§1.** Yours will vary. Typical values are 4,096-byte pages with 64-byte lines on a PC, and 16,384 with 128 on Apple silicon.
+
+**§2.** (a) 0.25 ns. (b) 400 cycles, or up to 1,600 instructions.
+
+**§3.** (a) Four NANDs, so 16 transistors. (b) `OR(AND(a, b), AND(c, OR(a, b)))`. It's the full adder's carry out. (c) Result 252 with carry 0. In a subtraction, carry 0 means that a borrow happened: $5 - 9 = -4$, and $256 - 4 = 252$.
+
+**§4.** (a) 0, then 1: nothing changes until the clock rises. (b) Eight bits wrap at 256, and $300 - 256 = 44$. For each tick, compute `alu(v, 1, 0)[0]`, then update every flip-flop with its bit, first with clock 0 and then with clock 1.
+
+**§5.** (a) $2 + 10 \times 3 = 32$. (b) `li a0, 1` / `li t0, 10` / `loop: add a0, a0, a0` / `addi t0, t0, -1` / `bnez t0, loop`. (c) At `-O0` every variable lives on the stack, so each use is a load and each change is a store.
+
+**§6.** (a) `0x00c58533`. (b) `sub s0, s1, t0`. (c) `lui a0, 0xDEADC` and `addi a0, a0, -273`. The low part, `0xEEF`, counts as negative, so the upper part goes up by one.
+
+**§7.** (a) `add` 500 ps, `lw` 700, `sw` 650, `beq` 450. (b) 700 ps, about 1.43 GHz. (c) Write register: yes; write memory: no; next pc: +4. The figure has no way to send an immediate to the register file without adding a register to it. Add an input to the last mux, or let the ALU's first input be zero.
+
+**§8.** (a) 1.0 s. (b) $4.8 \times 10^9 \times 0.6 / (3 \times 10^9) = 0.96$ s: slightly better. (c) $1/(0.4 + 0.2) = 1.67$ against $1/(0.75 + 0.0025) \approx 1.33$. The first.
+
+**§9.** (a) One: `add` needs `a1` from the load right before it. (b) No. The `add` needs both loads and the `sw` needs the `add`, so there's nothing to put in the gap. (c) Two stalls as written. Do both loads first, then both `add`s: none.
+
+**§10.** (a) One-bit: 1/3, since it's wrong at each N and at the T after it. Two-bit: 2/3. (b) $0.4 + 0.2 \times 0.03 \times 15 = 0.49$. (c) Anything without a short repeating pattern works, such as branching on bits of a pseudo-random number.
+
+**§11.** (a) 5 cycles: A takes 4 and B follows, while C and D finish in the first 2. (b) 6: both loads together (4), both `add`s (1), then `t4` (1). (c) `mul` to the first `sw`, and `add` to the second `sw`. (Both `sw`s also need `s0`.)
+
+**§12.** (a) The leak isn't in `value`. It's in *which* cache line was loaded. (b) The time shows how many leading characters are right, so an attacker can guess one at a time. Compare every character no matter what, using a library's constant-time comparison, and store password hashes instead of passwords.
+
+**§13.** (a) $32{,}768 / (64 \times 8) = 64$ sets: 6 offset, 6 index, 20 tag bits. (b) Tag `0x1000F`, index 11 (`0xB`), offset 4. (c) A multiple of $64 \times 64 = 4{,}096$ bytes.
+
+**§14.** (a) $3 + 0.08 \times 200 = 19$ cycles. With L2: $3 + 0.08 \times (12 + 0.25 \times 200) = 7.96$. (b) 1,000 lines, against 63. (c) Rows 12.5%, because eight words share a line. Columns stay at 100%.
+
+**§15.** (a) As core 0 / core 1: E/I, S/S, M/I, S/S, I/M. (b) It's 32 bytes, so one line (or two if it straddles a boundary), and all eight threads fight over it: false sharing.
+
+**§16.** (a) Whichever order you choose, the last read comes after both writes, so it sees a 1. (b) `flag` = 1 with `data` = 0. The writer's stores may have become visible out of order, or the reader's loads may have run out of order. (c) Only store buffering. x86-64 keeps stores in order and loads in order.
+
+**§17.** (a) $30 + 9 \times 15 = 165$ ns, against $30 + 9 \times 45 = 435$ ns. (b) $64 / 80\ \text{ns} = 0.8$ GB/s. (c) $200 \times 10^9 \times 10^{-7} / 128 \approx 157$.
+
+**§18.** (a) Exception, interrupt, system call, exception, interrupt. (b) If privilege rose first, user code would run with full power for a moment. If the jump came first, kernel code would run without it. (c) Keep the processor forever, since the timer couldn't take it back.
+
+**§19.** (a) $10^8 \times 100$ ns = 10 s. In 64 KB chunks, about 1,500 calls: 0.15 ms. (b) The sum can wrap around: `0xFFFFF000 + 0x2000` is `0x1000`, which looks small and passes. (c) Varies.
+
+**§20.** (a) VPN[1] = 3, VPN[0] = 5, offset `0x123`. (b) Page `0x80031000`. Flags `0x0F`: valid, readable, writable, executable, and *not* accessible to user mode. (c) A root and two second-level tables: 3 pages, 12 KiB. A flat table takes $2^{20} \times 4$ bytes = 4 MiB.
+
+**§21.** (a) Faults on 1, 2, 3; hit on 1; faults on 4 (evicts 1), 1 (evicts 2), 2 (evicts 3), 5 (evicts 4); hits on 1 and 2; faults on 3 and 4. Nine. (b) $100 + 100{,}000 / 100{,}000 = 101$ ns, 1% slower. At one in 1,000 it would be twice as slow. (c) 10. After the parent has copied a page, the child is the only owner of the original and can write to it directly.
+
+**§22.** (a) 8. (b) Blocked, ready, blocked. (c) A to B: same address space, so the page table and TLB stay useful, and probably much of the cache.
+
+**§23.** (a) FCFS: `PPPQQQQQR`, turnaround 5.33, response 2.33. RR: `PPQQPRQQQ`, turnaround 5.33, response 1.00. (b) First come, first served. (c) Priority inversion: the medium thread keeps the low one from running, so the lock is never released.
+
+**§24.** (a) T1 `lw` (0), T2 `lw` (0), T1 `addi`, T1 `sw` (1), T2 `addi`, T2 `sw` (1). (b) 4,000,000. (c) The `plain++` line in `f_plain`.
+
+**§25.** (a) Consumer 1 waits on an empty buffer. A producer adds an item and signals. Before consumer 1 gets the lock, consumer 2 takes the item. Consumer 1 then continues with `if`, and takes from an empty buffer. (b) Everyone holds one fork and waits: deadlock. Number the forks, and always pick up the lower-numbered one first. (c) Start at 0. A posts after loading; B waits before using the file.
+
+**§26.** (a) 32 and 144. (b) `None`: there are plenty of free bytes but no large block. (c) With a 256-byte heap: allocate 96, allocate 48, free the 96, allocate 48, free the *first* 48, allocate 64, allocate 96. First fit succeeds. Best fit fails at the last step, because the third allocation went into the small gap at the end and split up the space.
+
+**§27.** (a) $9 + 4.2 = 13.2$ ms, about 76 per second. 10,000 take a bit over 2 minutes. (b) 12,500 per second, 0.8 s. With 32 at once, 25 ms. (c) The page cache still had it.
+
+**§28.** (a) Same inode number, and yes: `b` still names the file. (b) There's no commit record, so recovery can't know that the plan is complete. (c) A rename only changes directory entries. Moving between file systems means copying, which isn't atomic.
+
+**§29.** (a) Varies. (b) The driver for the disk, RAID or encryption that holds the root file system may be a module stored *on* that file system. (c) Anyone who could change the drive could change the check.
+
+**§30.** (a) `0x800FFFFF`. (b) 15. (c) Every run is identical, so a bug happens at the same tick each time.
+
+**§31.** (a) In `0x00028863`, bits 11–8 are `1000`, which are offset bits 4–1. That's $8 \times 2 = 16$, and the other offset bits are 0. (b) `line 1: addi: immediate 5000 is outside -2048..2047`. (c) `bge x0, rs, label`.
+
+**§32.** (a) 5050. (b) `test_bytes_sign_extend`. (c) Add `"mul": (0, 1)` to `R_TYPE`, and before the register-register line add a case for `f7 == 1 and f3 == 0` that sets `x[rd] = a * b & M32`.
+
+**§33.** (a) 16 KiB. A column visits one set in 16, so you need 512 sets to hold 64 lines. (b) Yes, to 25%: the 64 lines now fit anywhere, and the cache holds exactly 64. (c) It falls from 100% to about 50%. The steps no longer line up with the set count, so the column spreads over all the sets.
+
+**§34.** (a) Opcode `0x73` (system), rd 0, funct3 1 (`csrrw`), rs1 5 (`t0`), CSR `0x300` (`mstatus`). (b) 4, a misaligned load. (c) The handler's first instruction lies outside the program's fence, so it would fault. That trap would overwrite `mepc` and `mcause` before they were saved, and the cause of the first trap would be lost.
+
+**§35.** (a) Same offset, different base address: each program was loaded in its own 64 KiB. (b) A wake-up time. If nobody is ready but someone is asleep, set the alarm for the earliest wake-up and wait (`wfi`). (c) None of them: no program here uses `x18`. That's what makes such bugs so dangerous. They wait for the first program that does. (d) Ask it to print all 64 KiB in one call.
+
+**§36.** (a) Varies. (b) They drop dramatically, because the prefetcher sees a steady pattern. @@N8200@@
+
+**§37.** Yes, it can. Shared libraries and other shared pages are counted once for every process that maps them.
+
+**§38.** (a) A virtual machine or strong sandbox; containers; a sandbox without network access (a network namespace or `seccomp`). (b) There's only one kernel. (c) They normally do: ASLR.
+
+**§39.** @@IPC@@ (b) No. It used only 1.1 s of processor time and waited for 8.9. Check disk, network and locks. (c) You can't tell. The averages (1.01 and 1.00) differ by much less than the spread.
+
+**§40.** (a) The OOM killer ended it: `dmesg`. (b) Threads are stuck on a lock or an exhausted pool: get all stacks with `gdb -p` or `lldb -p`. (c) Thrashing: `vmstat 1`. (d) A race: rebuild with `-fsanitize=thread`.
